@@ -177,12 +177,28 @@ class SurveyDB:
             "created_at": row["created_at"],
         }
 
-    def _load_custom_emojis_into_meta(self) -> None:
+    def refresh_custom_emojis_meta(self) -> None:
+        """Reload custom_emojis from SQLite into in-memory emoji_meta (keeps remote-synced DBs fresh)."""
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM custom_emojis ORDER BY sort_rank DESC").fetchall()
+            try:
+                rows = conn.execute("SELECT * FROM custom_emojis ORDER BY sort_rank DESC").fetchall()
+            except sqlite3.OperationalError:
+                return
+            live_custom: dict[str, dict[str, Any]] = {}
             for r in rows:
                 item = self._custom_row_to_item(r)
-                self.emoji_meta[item["id"]] = item
+                live_custom[item["id"]] = item
+            stale = [
+                eid
+                for eid, meta in self.emoji_meta.items()
+                if meta.get("custom") and eid not in live_custom
+            ]
+            for eid in stale:
+                self.emoji_meta.pop(eid, None)
+            self.emoji_meta.update(live_custom)
+
+    def _load_custom_emojis_into_meta(self) -> None:
+        self.refresh_custom_emojis_meta()
 
     def get_custom_items(self) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -468,6 +484,7 @@ class SurveyDB:
             }
 
     def get_ranking(self, type_filter: str = "all") -> list[dict[str, Any]]:
+        self.refresh_custom_emojis_meta()
         where = ""
         params: tuple[Any, ...] = ()
         if type_filter in ("s", "static"):
@@ -1214,6 +1231,7 @@ def create_server(
             if path == "/api/admin/overview":
                 if not self._require_admin():
                     return
+                db.refresh_custom_emojis_meta()
                 stats = db.get_public_stats()
                 ranking = db.get_ranking("all")
                 submissions = db.get_submissions(limit=200)

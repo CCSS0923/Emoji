@@ -91,13 +91,13 @@ class RemoteDBSyncer:
         except Exception:
             return None
 
-    def _sync_custom_assets_locked(self) -> int:
-        """Download any custom emoji image files referenced in synced DB that are missing locally."""
-        if not self.local_db.exists():
+    def _sync_custom_assets(self, db_path: Path) -> int:
+        """Download any custom emoji image files referenced in db_path that are missing locally."""
+        if not db_path.exists():
             return 0
         paths_to_check: list[str] = []
         try:
-            conn = sqlite3.connect(str(self.local_db), timeout=10.0)
+            conn = sqlite3.connect(str(db_path), timeout=10.0)
             try:
                 rows = conn.execute(
                     "SELECT file_path, thumb_path, discord_path FROM custom_emojis"
@@ -151,6 +151,9 @@ class RemoteDBSyncer:
                 raise ValueError("응답이 유효한 SQLite DB 형식이 아닙니다.")
             Path(tmp_path).write_bytes(data)
 
+            # Download any missing custom emoji images BEFORE committing DB snapshot (prevents 404 race)
+            self._sync_custom_assets(Path(tmp_path))
+
             pub_url = self._fetch_remote_public_url()
 
             # Use SQLite online backup API into local_db so active readers never hit file lock errors
@@ -165,7 +168,6 @@ class RemoteDBSyncer:
                 finally:
                     dst.close()
                     src.close()
-                self._sync_custom_assets_locked()
                 now = time.strftime("%Y-%m-%d %H:%M:%S")
                 self._status.update(
                     {

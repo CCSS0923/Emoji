@@ -374,7 +374,10 @@
         tbody.innerHTML = '<tr><td colspan="6" class="empty">아직 접수된 응답이 없습니다.</td></tr>';
         return;
       }
-      const metaMap = overviewData.emoji_meta || {};
+      const metaMap = Object.assign({}, overviewData.emoji_meta || {});
+      for (const c of overviewData.custom_emojis || []) {
+        if (c && c.id && !metaMap[c.id]) metaMap[c.id] = c;
+      }
       tbody.innerHTML = subs
         .map((s) => {
           const chips = (s.emoji_ids || [])
