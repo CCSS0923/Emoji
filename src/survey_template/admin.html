@@ -398,7 +398,7 @@
           return `
             <tr>
               <td><strong>#${i + 1}</strong></td>
-              <td>${thumbHtml("thumb", [r.p, r.th], r.dn || r.id, r.dn || r.id)}</td>
+              <td>${thumbHtml("thumb", [r.th, r.p], r.dn || r.id, r.dn || r.id)}</td>
               <td>
                 <div><strong>${esc(dn)}</strong>${customTag}</div>
                 <div style="margin-top:2px;"><code>${esc(slug)}</code> <span class="muted" style="font-size:0.74rem;">(${esc(r.id)})</span></div>

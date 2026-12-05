@@ -61,6 +61,8 @@
   let currentGroup = CFG.defaultGroup || "category";
   let currentSort = CFG.defaultSort || "newest";
   let currentZoomId = null;
+  let spriteMeta = null;
+  let animAutoplay = false;
 
   const els = {
     title: document.getElementById("survey-title"),
@@ -83,6 +85,7 @@
     groupSelect: document.getElementById("group-select"),
     sortSelect: document.getElementById("sort-select"),
     collapseAllBtn: document.getElementById("collapse-all-btn"),
+    animModeBtn: document.getElementById("anim-mode-btn"),
     resultStatus: document.getElementById("result-status"),
     limitHint: document.getElementById("limit-hint"),
     container: document.getElementById("emoji-container"),
@@ -353,20 +356,46 @@
     els.collapseAllBtn.textContent = allCollapsed ? "모두 펼치기" : "모두 접기";
   }
 
-  // Lazy load animated WebP only when visible in viewport
+  function activateCardAnim(stage) {
+    const animSrc = stage.dataset.animSrc;
+    if (!animSrc || stage.querySelector(".emoji-anim-overlay")) return;
+    const baseThumb = stage.querySelector(".emoji-sprite, .emoji-base-img");
+    const animImg = document.createElement("img");
+    animImg.className = "emoji-anim-overlay";
+    animImg.alt = "";
+    animImg.decoding = "async";
+    animImg.onload = () => {
+      if (animImg.isConnected && baseThumb) baseThumb.style.visibility = "hidden";
+    };
+    animImg.onerror = () => {
+      animImg.remove();
+      if (baseThumb) baseThumb.style.visibility = "";
+    };
+    animImg.src = animSrc;
+    stage.appendChild(animImg);
+  }
+
+  function deactivateCardAnim(stage) {
+    const ov = stage.querySelector(".emoji-anim-overlay");
+    if (ov) ov.remove();
+    const baseThumb = stage.querySelector(".emoji-sprite, .emoji-base-img");
+    if (baseThumb) baseThumb.style.visibility = "";
+  }
+
+  // Strictly play animated WebP only while visible in viewport when autoplay mode is enabled
   const animObserver = new IntersectionObserver(
     (entries) => {
+      if (!animAutoplay) return;
       for (const entry of entries) {
-        const img = entry.target;
-        const animSrc = img.dataset.animSrc;
-        if (!animSrc) continue;
-        if (entry.isIntersecting && img.dataset.loadedAnim !== "1") {
-          img.src = animSrc;
-          img.dataset.loadedAnim = "1";
+        const stage = entry.target;
+        if (entry.isIntersecting) {
+          activateCardAnim(stage);
+        } else {
+          deactivateCardAnim(stage);
         }
       }
     },
-    { rootMargin: "240px 0px" }
+    { rootMargin: "0px" }
   );
 
   const sentinelObserver = new IntersectionObserver(
@@ -389,18 +418,45 @@
     const stage = document.createElement("div");
     stage.className = "card-stage";
 
-    const img = document.createElement("img");
-    img.alt = item.id;
-    img.loading = "lazy";
-    img.decoding = "async";
-    if (item.t === "a") {
-      img.src = item.th || item.p;
-      img.dataset.animSrc = item.p;
-      animObserver.observe(img);
+    const useSprite =
+      spriteMeta &&
+      Array.isArray(spriteMeta.sheets) &&
+      Array.isArray(item.sp) &&
+      item.sp.length === 3 &&
+      spriteMeta.sheets[item.sp[0]];
+
+    if (useSprite) {
+      const [sheetIdx, col, row] = item.sp;
+      const cols = Math.max(2, Number(spriteMeta.cols) || 10);
+      const rows = Math.max(2, Number(spriteMeta.rows) || 10);
+      const sp = document.createElement("div");
+      sp.className = "emoji-sprite";
+      sp.setAttribute("role", "img");
+      sp.setAttribute("aria-label", item.dn || item.id);
+      sp.style.backgroundImage = `url("${spriteMeta.sheets[sheetIdx]}")`;
+      sp.style.backgroundSize = `${cols * 100}% ${rows * 100}%`;
+      sp.style.backgroundPosition = `${(col / (cols - 1)) * 100}% ${(row / (rows - 1)) * 100}%`;
+      stage.appendChild(sp);
     } else {
-      img.src = item.p;
+      const img = document.createElement("img");
+      img.className = "emoji-base-img";
+      img.alt = item.dn || item.id;
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.src = item.t === "a" ? item.th || item.p : item.p;
+      stage.appendChild(img);
     }
-    stage.appendChild(img);
+
+    if (item.t === "a") {
+      stage.dataset.animSrc = item.p;
+      card.addEventListener("pointerenter", () => activateCardAnim(stage));
+      card.addEventListener("pointerleave", () => {
+        if (!animAutoplay) deactivateCardAnim(stage);
+      });
+      if (animAutoplay) {
+        animObserver.observe(stage);
+      }
+    }
 
     if (item.t === "a") {
       const tp = document.createElement("span");
@@ -1589,6 +1645,22 @@
       applyFilters();
     });
 
+    if (els.animModeBtn) {
+      els.animModeBtn.addEventListener("click", () => {
+        animAutoplay = !animAutoplay;
+        els.animModeBtn.textContent = animAutoplay ? "움짤: 자동 재생" : "움짤: 호버 재생";
+        const stages = els.container.querySelectorAll(".card-stage[data-anim-src]");
+        if (animAutoplay) {
+          stages.forEach((st) => animObserver.observe(st));
+        } else {
+          stages.forEach((st) => {
+            animObserver.unobserve(st);
+            deactivateCardAnim(st);
+          });
+        }
+      });
+    }
+
     document.querySelectorAll(".size-toggle button").forEach((btn) => {
       btn.addEventListener("click", () => {
         document.querySelectorAll(".size-toggle button").forEach((b) => b.classList.remove("active"));
@@ -1805,6 +1877,7 @@
       const data = await res.json();
 
       catalogClientVersion = data.client?.version || "?";
+      spriteMeta = data.sprites || null;
       baseCategories = (data.categories || []).filter((c) => c.key !== "CustomUpload");
 
       allItems = data.items.map((it) => ({

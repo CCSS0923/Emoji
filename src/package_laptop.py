@@ -172,6 +172,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
         for src_rel in (
             "src/__init__.py",
+            "src/build_survey.py",
             "src/emoji_naming.py",
             "src/survey_server.py",
             "src/run_public_survey.py",

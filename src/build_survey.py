@@ -297,6 +297,131 @@ def _convert_gif_to_webp(src_gif: Path, dst_webp: Path, target_size: int, qualit
         )
 
 
+def build_sprite_sheets(
+    survey_dir: Path,
+    *,
+    tile_size: int = 96,
+    cols: int = 10,
+    rows: int = 10,
+    quality: int = 80,
+) -> dict[str, Any]:
+    """Pack all built-in emoji thumbnails into 10x10 WebP sprite sheets ordered by newest rank.
+
+    Updates survey/data/emojis.json in-place with top-level `sprites` metadata and per-item
+    `sp: [sheet_idx, col, row]` coordinates.
+    """
+    emojis_path = survey_dir / "data" / "emojis.json"
+    if not emojis_path.exists():
+        return {"sheets": 0, "packed": 0, "total_bytes": 0}
+
+    data = json.loads(emojis_path.read_text(encoding="utf-8"))
+    items: list[dict[str, Any]] = data.get("items", [])
+    sprites_dir = survey_dir / "assets" / "sprites"
+    sprites_dir.mkdir(parents=True, exist_ok=True)
+
+    # Order newest-first so the initial viewport loads from sprite_00.webp in 1 HTTP request
+    ordered_indices = sorted(
+        range(len(items)),
+        key=lambda i: (-float(items[i].get("r", 0.0)), str(items[i].get("id", ""))),
+    )
+
+    per_sheet = cols * rows
+    sheet_w = tile_size * cols
+    sheet_h = tile_size * rows
+    sheet_rel_paths: list[str] = []
+    packed = 0
+    total_bytes = 0
+
+    valid_entries: list[tuple[int, Path]] = []
+    for idx in ordered_indices:
+        it = items[idx]
+        rel = it.get("th") or it.get("p") or ""
+        if not rel:
+            it.pop("sp", None)
+            continue
+        fp = survey_dir / rel
+        if fp.exists() and fp.is_file():
+            valid_entries.append((idx, fp))
+        else:
+            it.pop("sp", None)
+
+    num_sheets = (len(valid_entries) + per_sheet - 1) // per_sheet
+    for s_idx in range(num_sheets):
+        chunk = valid_entries[s_idx * per_sheet : (s_idx + 1) * per_sheet]
+        canvas = Image.new("RGBA", (sheet_w, sheet_h), (0, 0, 0, 0))
+        for pos, (item_idx, fp) in enumerate(chunk):
+            col = pos % cols
+            row = pos // cols
+            try:
+                with Image.open(fp) as im:
+                    rgba = im.convert("RGBA")
+                    w, h = rgba.size
+                    if w != tile_size or h != tile_size:
+                        scale = min(tile_size / max(1, w), tile_size / max(1, h))
+                        nw = max(1, int(round(w * scale)))
+                        nh = max(1, int(round(h * scale)))
+                        rgba = rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+                        ox = col * tile_size + (tile_size - nw) // 2
+                        oy = row * tile_size + (tile_size - nh) // 2
+                    else:
+                        ox = col * tile_size
+                        oy = row * tile_size
+                    canvas.paste(rgba, (ox, oy), rgba)
+                    items[item_idx]["sp"] = [s_idx, col, row]
+                    packed += 1
+            except Exception:
+                items[item_idx].pop("sp", None)
+
+        rel_sheet = f"assets/sprites/sprite_{s_idx:02d}.webp"
+        out_fp = survey_dir / rel_sheet
+        canvas.save(out_fp, format="WEBP", quality=quality, method=4)
+        total_bytes += out_fp.stat().st_size
+        sheet_rel_paths.append(rel_sheet)
+
+    # Remove any obsolete extra sprite sheets from earlier builds
+    valid_names = {Path(p).name for p in sheet_rel_paths}
+    for old_fp in sprites_dir.glob("sprite_*.webp"):
+        if old_fp.name not in valid_names:
+            try:
+                old_fp.unlink()
+            except OSError:
+                pass
+
+    data["sprites"] = {
+        "size": tile_size,
+        "cols": cols,
+        "rows": rows,
+        "sheets": sheet_rel_paths,
+    }
+    emojis_path.write_text(
+        json.dumps(data, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    return {"sheets": len(sheet_rel_paths), "packed": packed, "total_bytes": total_bytes}
+
+
+def ensure_sprite_sheets(survey_dir: Path) -> None:
+    """Build missing WebP sprite sheets on-the-fly if emojis.json references sheets not yet on disk."""
+    emojis_path = survey_dir / "data" / "emojis.json"
+    if not emojis_path.exists():
+        return
+    try:
+        data = json.loads(emojis_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    sp = data.get("sprites")
+    if isinstance(sp, dict) and sp.get("sheets"):
+        if all((survey_dir / rel).exists() for rel in sp["sheets"]):
+            return
+    print("[survey] 썸네일 스프라이트 시트 자동 생성 중 (최초 1회)...")
+    t0 = time.time()
+    res = build_sprite_sheets(survey_dir)
+    print(
+        f"[survey] 스프라이트 시트 {res['sheets']}장 생성 완료 "
+        f"({res['packed']}개, {res['total_bytes'] / (1024 * 1024):.2f} MB, {time.time() - t0:.1f}s)"
+    )
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     t0 = time.time()
     parser = argparse.ArgumentParser(
@@ -491,6 +616,13 @@ def main(argv: Optional[list[str]] = None) -> int:
         remove_duplicate_files=True,
     )
     final_count = naming_res["kept_count"]
+
+    # Build fast WebP thumbnail sprite sheets (100 emojis per HTTP request)
+    sprite_res = build_sprite_sheets(out_dir)
+    print(
+        f"[survey] Sprite sheets : {sprite_res['sheets']} WebP sheets "
+        f"({sprite_res['packed']} thumbnails, {sprite_res['total_bytes'] / (1024 * 1024):.2f} MB)"
+    )
 
     # Calculate final deploy size
     total_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())

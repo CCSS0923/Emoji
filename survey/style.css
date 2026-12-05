@@ -530,6 +530,22 @@ select:focus {
   image-rendering: auto;
 }
 
+.emoji-sprite {
+  width: 100%;
+  height: 100%;
+  background-repeat: no-repeat;
+  pointer-events: none;
+}
+
+.card-stage .emoji-anim-overlay {
+  position: absolute;
+  inset: 8px;
+  width: calc(100% - 16px);
+  height: calc(100% - 16px);
+  object-fit: contain;
+  pointer-events: none;
+}
+
 .pill-type {
   position: absolute;
   top: 6px;

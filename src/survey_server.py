@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import csv
+import gzip
 import hashlib
 import io
 import ipaddress
@@ -18,7 +19,7 @@ import threading
 import time
 import urllib.parse
 import zipfile
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1039,6 +1040,63 @@ def _compress_gif_for_discord(src_gif: Path, max_bytes: int = 250 * 1024) -> byt
     return best
 
 
+COMPRESSIBLE_PREFIXES = (
+    "application/json",
+    "application/javascript",
+    "text/",
+)
+
+
+class _StaticFileCache:
+    """Thread-safe bounded LRU cache for static files (raw + pre-gzipped bytes + ETag)."""
+
+    def __init__(self, max_bytes: int = 48 * 1024 * 1024) -> None:
+        self.max_bytes = max_bytes
+        self._total = 0
+        self._lock = threading.Lock()
+        # key -> (mtime_ns, size, etag, raw_bytes, gz_bytes_or_none)
+        self._items: OrderedDict[str, tuple[int, int, str, bytes, Optional[bytes]]] = OrderedDict()
+
+    def get(self, fpath: Path, ctype: str) -> Optional[tuple[str, bytes, Optional[bytes]]]:
+        try:
+            st = fpath.stat()
+        except OSError:
+            return None
+        key = str(fpath)
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+
+        with self._lock:
+            entry = self._items.get(key)
+            if entry is not None and entry[0] == mtime_ns and entry[1] == size:
+                self._items.move_to_end(key)
+                return (entry[2], entry[3], entry[4])
+
+        try:
+            raw = fpath.read_bytes()
+        except OSError:
+            return None
+
+        etag = f'"{mtime_ns:x}-{size:x}"'
+        gz: Optional[bytes] = None
+        if len(raw) >= 512 and ctype.startswith(COMPRESSIBLE_PREFIXES):
+            gz = gzip.compress(raw, compresslevel=6)
+
+        entry_bytes = len(raw) + (len(gz) if gz else 0)
+        if entry_bytes <= self.max_bytes // 4:
+            with self._lock:
+                old = self._items.pop(key, None)
+                if old is not None:
+                    self._total -= len(old[3]) + (len(old[4]) if old[4] else 0)
+                while self._items and self._total + entry_bytes > self.max_bytes:
+                    _, evicted = self._items.popitem(last=False)
+                    self._total -= len(evicted[3]) + (len(evicted[4]) if evicted[4] else 0)
+                self._items[key] = (mtime_ns, size, etag, raw, gz)
+                self._total += entry_bytes
+
+        return (etag, raw, gz)
+
+
 def create_server(
     host: str,
     port: int,
@@ -1059,9 +1117,18 @@ def create_server(
             f"{emojis_json_path} not found. Run build_survey.bat first."
         )
 
+    # Auto-build WebP thumbnail sprite sheets if missing (e.g. right after git pull on Laptop)
+    try:
+        from .build_survey import ensure_sprite_sheets
+
+        ensure_sprite_sheets(survey_dir)
+    except Exception as e:
+        print(f"[survey] 스프라이트 시트 확인 건너뜀: {e}")
+
     raw_catalog = json.loads(emojis_json_path.read_text(encoding="utf-8"))
     base_items: list[dict[str, Any]] = list(raw_catalog.get("items", []))
     base_categories: list[dict[str, Any]] = list(raw_catalog.get("categories", []))
+    static_cache = _StaticFileCache(max_bytes=48 * 1024 * 1024)
     character_catalog: list[tuple[str, str]] = [
         (c["key"], extract_ko_name(c.get("label", ""), c["key"]))
         for c in base_categories
@@ -1121,22 +1188,40 @@ def create_server(
 
             return False
 
+        def _accepts_gzip(self) -> bool:
+            return "gzip" in (self.headers.get("Accept-Encoding") or "").lower()
+
         def _send_bytes(
             self,
             status: int,
             body: bytes,
             content_type: str,
             extra_headers: Optional[dict[str, str]] = None,
+            precompressed_gz: Optional[bytes] = None,
         ) -> None:
             try:
+                payload = body
+                use_gz = False
+                if status == HTTPStatus.OK and self._accepts_gzip():
+                    if precompressed_gz is not None:
+                        payload = precompressed_gz
+                        use_gz = True
+                    elif len(body) >= 512 and content_type.startswith(COMPRESSIBLE_PREFIXES):
+                        payload = gzip.compress(body, compresslevel=6)
+                        use_gz = True
+
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(payload)))
+                if use_gz:
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Vary", "Accept-Encoding")
                 if extra_headers:
                     for k, v in extra_headers.items():
                         self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(body)
+                if payload:
+                    self.wfile.write(payload)
             except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
                 # Harmless when visitor scrolls away / cancels in-flight image requests
                 pass
@@ -1165,12 +1250,27 @@ def create_server(
                 return
             ext = fpath.suffix.lower()
             ctype = MIME_MAP.get(ext) or mimetypes.guess_type(str(fpath))[0] or "application/octet-stream"
-            data = fpath.read_bytes()
+            cached = static_cache.get(fpath, ctype)
+            if cached is None:
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Not Found", "text/plain; charset=utf-8")
+                return
+            etag, data, gz_data = cached
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm and (inm == etag or etag in [t.strip() for t in inm.split(",")]):
+                try:
+                    self.send_response(HTTPStatus.NOT_MODIFIED)
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", cache_control)
+                    self.end_headers()
+                except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
+                    pass
+                return
             self._send_bytes(
                 HTTPStatus.OK,
                 data,
                 ctype,
-                {"Cache-Control": cache_control},
+                {"Cache-Control": cache_control, "ETag": etag},
+                precompressed_gz=gz_data,
             )
 
         def do_GET(self) -> None:
@@ -1199,6 +1299,7 @@ def create_server(
                         "client": raw_catalog.get("client", {}),
                         "generated_at": raw_catalog.get("generated_at", ""),
                         "naming_schema_version": raw_catalog.get("naming_schema_version", 2),
+                        "sprites": raw_catalog.get("sprites"),
                         "custom_count": len(custom_items),
                         "categories": cats,
                         "items": merged_items,
@@ -1501,9 +1602,9 @@ def create_server(
                 except Exception:
                     pass
             cache_hdr = (
-                "no-cache"
+                "public, max-age=60"
                 if rel.startswith("assets/custom/")
-                else ("public, max-age=604800" if rel.startswith("assets/") else "no-cache")
+                else ("public, max-age=31536000, immutable" if rel.startswith("assets/") else "no-cache")
             )
             self._serve_file(resolved, cache_control=cache_hdr)
 
