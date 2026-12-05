@@ -638,6 +638,19 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                 print(f"  [경고] 서버 ID {self.cfg.guild_id} 를 찾을 수 없습니다. 봇이 해당 서버에 초대되었는지 확인하세요!")
             else:
                 print(f"  ▶ 대상 서버       : {guild.name} (ID: {guild.id}, 서버 슬롯 한도: 정적 {guild.emoji_limit} / 동적 {guild.emoji_limit})")
+                if self.cfg.log_channel_id > 0:
+                    lch = guild.get_channel_or_thread(self.cfg.log_channel_id)
+                    if lch is None:
+                        try:
+                            lch = await self.fetch_channel(self.cfg.log_channel_id)
+                        except discord.Forbidden:
+                            print(f"  [경고] 로그 채널({self.cfg.log_channel_id}) 접근 권한 없음 (403 Missing Access) — 비공개 채널이라면 채널 권한에 봇을 추가해주세요!")
+                            lch = None
+                        except Exception as e:
+                            print(f"  [경고] 로그 채널({self.cfg.log_channel_id}) 조회 실패: {e}")
+                            lch = None
+                    if lch is not None:
+                        print(f"  ▶ 로그 채널       : #{getattr(lch, 'name', lch.id)} (ID: {lch.id})")
             print(f"  ▶ 설문 데이터     : {self.cfg.survey_server_url} (폴백: {self.cfg.db_path})")
             print(f"  ▶ 동기화 기준     : 최소 {self.cfg.min_votes}표 이상 · 상위 정적 {self.cfg.max_static} / 동적 {self.cfg.max_animated}")
             print(f"  ▶ 자동 동기화     : {'ON' if self.cfg.auto_sync_enabled else 'OFF'} ({self.cfg.sync_interval_sec}초 주기, 1회 최대 추가 {self.cfg.max_adds_per_sync}개)")
@@ -661,11 +674,18 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
         async def _send_log_embed(self, guild: discord.Guild, title: str, desc: str, color: int = 0x38BDF8) -> None:
             if self.cfg.log_channel_id <= 0:
                 return
-            ch = guild.get_channel(self.cfg.log_channel_id)
+            ch = guild.get_channel_or_thread(self.cfg.log_channel_id)
             if ch is None:
                 try:
                     ch = await self.fetch_channel(self.cfg.log_channel_id)
-                except Exception:
+                except discord.Forbidden:
+                    print(
+                        f"[bot] 로그 채널({self.cfg.log_channel_id}) 접근 거부 (403 Missing Access) — "
+                        "비공개 채널인 경우 채널 편집 > 권한에서 봇 역할에 '채널 보기 / 메시지 보내기 / 링크 임베드'를 허용해주세요."
+                    )
+                    return
+                except Exception as e:
+                    print(f"[bot] 로그 채널({self.cfg.log_channel_id}) 조회 실패: {e}")
                     return
             if isinstance(ch, discord.abc.Messageable):
                 try:
@@ -674,6 +694,8 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                     await ch.send(embed=emb)
                 except Exception as e:
                     print(f"[bot] 로그 채널 전송 실패: {e}")
+            else:
+                print(f"[bot] 로그 채널({self.cfg.log_channel_id})은 메시지를 보낼 수 없는 채널 유형입니다.")
 
         async def execute_sync(
             self,
