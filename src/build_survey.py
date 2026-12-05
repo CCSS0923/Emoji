@@ -438,10 +438,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument(
         "--anim-size",
         type=int,
-        default=128,
-        help="Animated preview size in px for webp conversion (default: 128)",
+        default=96,
+        help="Animated preview size in px for webp conversion (default: 96)",
     )
-    parser.add_argument("--webp-quality", type=int, default=78, help="Animated WebP quality 1-100 (default: 78)")
+    parser.add_argument("--webp-quality", type=int, default=70, help="Animated WebP quality 1-100 (default: 70)")
     parser.add_argument("--force", action="store_true", help="Force re-copy/re-convert all assets")
     parser.add_argument("--reset-config", action="store_true", help="Overwrite survey/config.js with default template")
     args = parser.parse_args(argv)

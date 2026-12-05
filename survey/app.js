@@ -62,7 +62,6 @@
   let currentSort = CFG.defaultSort || "newest";
   let currentZoomId = null;
   let spriteMeta = null;
-  let animAutoplay = false;
 
   const els = {
     title: document.getElementById("survey-title"),
@@ -85,7 +84,6 @@
     groupSelect: document.getElementById("group-select"),
     sortSelect: document.getElementById("sort-select"),
     collapseAllBtn: document.getElementById("collapse-all-btn"),
-    animModeBtn: document.getElementById("anim-mode-btn"),
     resultStatus: document.getElementById("result-status"),
     limitHint: document.getElementById("limit-hint"),
     container: document.getElementById("emoji-container"),
@@ -382,10 +380,9 @@
     if (baseThumb) baseThumb.style.visibility = "";
   }
 
-  // Strictly play animated WebP only while visible in viewport when autoplay mode is enabled
+  // Auto-play lightweight animated WebP while visible in viewport (pause off-screen to save CPU/RAM)
   const animObserver = new IntersectionObserver(
     (entries) => {
-      if (!animAutoplay) return;
       for (const entry of entries) {
         const stage = entry.target;
         if (entry.isIntersecting) {
@@ -395,7 +392,7 @@
         }
       }
     },
-    { rootMargin: "0px" }
+    { rootMargin: "120px 0px" }
   );
 
   const sentinelObserver = new IntersectionObserver(
@@ -449,13 +446,7 @@
 
     if (item.t === "a") {
       stage.dataset.animSrc = item.p;
-      card.addEventListener("pointerenter", () => activateCardAnim(stage));
-      card.addEventListener("pointerleave", () => {
-        if (!animAutoplay) deactivateCardAnim(stage);
-      });
-      if (animAutoplay) {
-        animObserver.observe(stage);
-      }
+      animObserver.observe(stage);
     }
 
     if (item.t === "a") {
@@ -1644,22 +1635,6 @@
       }
       applyFilters();
     });
-
-    if (els.animModeBtn) {
-      els.animModeBtn.addEventListener("click", () => {
-        animAutoplay = !animAutoplay;
-        els.animModeBtn.textContent = animAutoplay ? "움짤: 자동 재생" : "움짤: 호버 재생";
-        const stages = els.container.querySelectorAll(".card-stage[data-anim-src]");
-        if (animAutoplay) {
-          stages.forEach((st) => animObserver.observe(st));
-        } else {
-          stages.forEach((st) => {
-            animObserver.unobserve(st);
-            deactivateCardAnim(st);
-          });
-        }
-      });
-    }
 
     document.querySelectorAll(".size-toggle button").forEach((btn) => {
       btn.addEventListener("click", () => {
