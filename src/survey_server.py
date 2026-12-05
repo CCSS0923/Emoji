@@ -1051,6 +1051,7 @@ def create_server(
     sync_now_hook: Optional[Callable[[], dict[str, Any]]] = None,
     remote_delete_hook: Optional[Callable[[int], bool]] = None,
     remote_delete_custom_hook: Optional[Callable[[str], bool]] = None,
+    missing_asset_hook: Optional[Callable[[str], bool]] = None,
 ) -> ThreadingHTTPServer:
     emojis_json_path = survey_dir / "data" / "emojis.json"
     if not emojis_json_path.exists():
@@ -1489,6 +1490,16 @@ def create_server(
                 self._send_bytes(HTTPStatus.FORBIDDEN, b"Forbidden", "text/plain; charset=utf-8")
                 return
 
+            # Remote-admin mode: lazily pull missing image assets from the Laptop server and cache them
+            if (
+                missing_asset_hook is not None
+                and rel.startswith("assets/")
+                and not resolved.exists()
+            ):
+                try:
+                    missing_asset_hook(rel)
+                except Exception:
+                    pass
             cache_hdr = (
                 "no-cache"
                 if rel.startswith("assets/custom/")

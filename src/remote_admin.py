@@ -195,6 +195,43 @@ class RemoteDBSyncer:
             except OSError:
                 pass
 
+    def fetch_missing_asset(self, rel: str) -> bool:
+        """On-demand download of a single missing survey asset (assets/...) from the Laptop server."""
+        clean = rel.lstrip("/").replace("\\", "/")
+        if not clean.startswith("assets/") or ".." in clean.split("/"):
+            return False
+        survey_root = DEFAULT_SURVEY_DIR.resolve()
+        dest = (survey_root / clean).resolve()
+        if not str(dest).startswith(str(survey_root)):
+            return False
+        if dest.exists() and dest.stat().st_size > 0:
+            return True
+        now = time.monotonic()
+        with self._lock:
+            neg = getattr(self, "_asset_miss_cache", None)
+            if neg is None:
+                neg = {}
+                self._asset_miss_cache = neg
+            if now - neg.get(clean, -1e9) < 15.0:
+                return False
+        try:
+            url = f"{self.remote_url}/{urllib.parse.quote(clean, safe='/')}"
+            req = urllib.request.Request(url, headers={"User-Agent": "ER-Emoji-RemoteAdmin/1.0"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                blob = resp.read()
+            if not blob:
+                raise ValueError("empty")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dest = dest.with_name(dest.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp_dest.write_bytes(blob)
+            tmp_dest.replace(dest)
+            print(f"[sync] 누락된 이미지 즉시 동기화: {clean}")
+            return True
+        except Exception:
+            with self._lock:
+                self._asset_miss_cache[clean] = now
+            return False
+
     def forward_delete(self, sub_id: int) -> bool:
         url = f"{self.remote_url}/api/admin/submission/{sub_id}"
         try:
@@ -306,6 +343,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         sync_now_hook=syncer.sync_once,
         remote_delete_hook=syncer.forward_delete,
         remote_delete_custom_hook=syncer.forward_delete_custom,
+        missing_asset_hook=syncer.fetch_missing_asset,
     )
     admin_url = f"http://127.0.0.1:{port}/admin"
     pub_url = syncer.get_public_url()

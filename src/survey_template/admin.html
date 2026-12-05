@@ -91,6 +91,16 @@
       width: 34px; height: 34px; border-radius: 6px; background: var(--bg);
       border: 1px solid var(--border); padding: 2px; object-fit: contain;
     }
+    .thumb, .sub-chip { opacity: 0; transition: opacity 0.18s ease; }
+    .thumb.loaded, .sub-chip.loaded { opacity: 1; }
+    .img-ph {
+      display: inline-flex; align-items: center; justify-content: center;
+      color: var(--muted); font-size: 0.62rem; font-weight: 700; text-align: center;
+      overflow: hidden; word-break: break-all; line-height: 1.1;
+      border: 1px dashed var(--border); box-sizing: border-box; opacity: 1 !important;
+    }
+    .thumb.img-ph { width: 48px; height: 48px; border-radius: 8px; background: #1f2634; }
+    .sub-chip.img-ph { width: 34px; height: 34px; border-radius: 6px; background: var(--bg); padding: 2px; }
     .muted { color: var(--muted); }
     code { font-family: ui-monospace, Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; }
     .empty { text-align: center; padding: 36px; color: var(--muted); }
@@ -111,7 +121,7 @@
           5초 자동 새로고침
         </label>
         <button class="btn" id="refresh-btn" type="button">새로고침</button>
-        <a class="btn" href="/" target="_blank">설문 페이지 열기</a>
+        <a class="btn" id="open-survey-link" href="/" target="_blank" rel="noopener" title="외부 공유 링크 확인 중... (확인 전에는 로컬 주소로 열림)">설문 페이지 열기</a>
       </div>
     </header>
 
@@ -275,6 +285,88 @@
         .replace(/"/g, "&quot;");
     }
 
+    // ---- Robust thumbnail loading -------------------------------------------------
+    // Successful URLs are remembered so 5s auto-refresh re-renders never flicker/re-download.
+    const THUMB_OK = new Set();
+    const THUMB_MAX_RETRY = 3;
+
+    function normAssetPath(p) {
+      if (!p) return "";
+      const s = String(p).trim();
+      if (/^(https?:|data:|blob:)/i.test(s)) return s;
+      return "/" + s.replace(/^\/+/, "");
+    }
+
+    function phLabel(label) {
+      const s = String(label || "?").replace(/^Emotion_|^Custom_/i, "");
+      return s.slice(0, 6);
+    }
+
+    function thumbHtml(cls, sources, label, title) {
+      const list = [...new Set((sources || []).map(normAssetPath).filter(Boolean))];
+      const tAttr = title ? ` title="${esc(title)}"` : "";
+      if (!list.length) {
+        return `<span class="${cls} img-ph"${tAttr}>${esc(phLabel(label))}</span>`;
+      }
+      const okSrc = list.find((u) => THUMB_OK.has(u));
+      const first = okSrc || list[0];
+      const loaded = okSrc ? " loaded" : "";
+      return `<img class="${cls}${loaded}" src="${esc(first)}" data-srcs="${esc(JSON.stringify(list))}" data-idx="${list.indexOf(first)}" data-retry="0" data-label="${esc(phLabel(label))}" decoding="async" alt=""${tAttr} onload="thumbOk(this)" onerror="thumbFail(this)" />`;
+    }
+
+    window.thumbOk = function (img) {
+      const base = (img.getAttribute("src") || "").split("?")[0];
+      if (base) THUMB_OK.add(base);
+      img.classList.add("loaded");
+    };
+
+    window.thumbFail = function (img) {
+      let srcs = [];
+      try { srcs = JSON.parse(img.dataset.srcs || "[]"); } catch {}
+      let idx = Number(img.dataset.idx || 0);
+      // 1) Try alternate path (thumb <-> full image)
+      if (idx + 1 < srcs.length) {
+        img.dataset.idx = String(idx + 1);
+        img.src = srcs[idx + 1];
+        return;
+      }
+      // 2) Retry with back-off + cache-buster (server may be pulling the file from the laptop)
+      const retry = Number(img.dataset.retry || 0);
+      if (retry < THUMB_MAX_RETRY && srcs.length) {
+        img.dataset.retry = String(retry + 1);
+        img.dataset.idx = "0";
+        setTimeout(() => {
+          if (!img.isConnected) return;
+          img.src = `${srcs[0]}?r=${Date.now()}`;
+        }, 800 * (retry + 1));
+        return;
+      }
+      // 3) Give up: render readable placeholder instead of a broken icon
+      const ph = document.createElement("span");
+      ph.className = `${img.classList.contains("sub-chip") ? "sub-chip" : "thumb"} img-ph`;
+      ph.textContent = img.dataset.label || "?";
+      if (img.title) ph.title = img.title;
+      img.replaceWith(ph);
+    };
+
+    function setHtmlIfChanged(el, html) {
+      if (el._lastHtml === html) return;
+      el._lastHtml = html;
+      el.innerHTML = html;
+    }
+
+    function updateSurveyLink(pubUrl) {
+      const a = document.getElementById("open-survey-link");
+      if (!a) return;
+      if (pubUrl) {
+        a.href = pubUrl;
+        a.title = `외부 공유 링크로 열기: ${pubUrl}`;
+      } else {
+        a.href = "/";
+        a.title = "외부 공유 링크가 아직 없어 로컬 주소로 엽니다.";
+      }
+    }
+
     function renderRanking() {
       const tbody = document.getElementById("rank-tbody");
       if (!overviewData) return;
@@ -290,11 +382,11 @@
       });
 
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty">아직 집계된 득표가 없습니다.</td></tr>';
+        setHtmlIfChanged(tbody, '<tr><td colspan="7" class="empty">아직 집계된 득표가 없습니다.</td></tr>');
         return;
       }
 
-      tbody.innerHTML = rows
+      setHtmlIfChanged(tbody, rows
         .slice(0, 300)
         .map((r, i) => {
           const pct = Math.min(100, Math.round((r.votes / totalSubs) * 100));
@@ -306,7 +398,7 @@
           return `
             <tr>
               <td><strong>#${i + 1}</strong></td>
-              <td><img class="thumb" src="${esc(r.p)}" loading="lazy" alt="" /></td>
+              <td>${thumbHtml("thumb", [r.p, r.th], r.dn || r.id, r.dn || r.id)}</td>
               <td>
                 <div><strong>${esc(dn)}</strong>${customTag}</div>
                 <div style="margin-top:2px;"><code>${esc(slug)}</code> <span class="muted" style="font-size:0.74rem;">(${esc(r.id)})</span></div>
@@ -326,7 +418,7 @@
             </tr>
           `;
         })
-        .join("");
+        .join(""));
     }
 
     function renderCustomEmojis() {
@@ -334,17 +426,17 @@
       const list = overviewData?.custom_emojis || [];
       document.getElementById("custom-count-note").textContent = `${list.length.toLocaleString()}종 등록됨`;
       if (!list.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty">등록된 커스텀 이모지가 없습니다.</td></tr>';
+        setHtmlIfChanged(tbody, '<tr><td colspan="7" class="empty">등록된 커스텀 이모지가 없습니다.</td></tr>');
         return;
       }
-      tbody.innerHTML = list
+      setHtmlIfChanged(tbody, list
         .map((it) => {
           const tag = it.t === "a" ? '<span class="tag tag-a">동적 GIF</span>' : '<span class="tag tag-s">정적 PNG</span>';
           const tagBadges = (it.tags || []).map((t) => `<span class="tag tag-c" style="margin-right:3px;">#${esc(t)}</span>`).join("");
           const specText = it.file_size ? `${esc(it.dimensions || "128x128")} · ${(it.file_size / 1024).toFixed(1)} KB` : "";
           return `
             <tr>
-              <td><img class="thumb" src="${esc(it.p)}" loading="lazy" alt="" /></td>
+              <td>${thumbHtml("thumb", [it.p, it.th, it.discord_p], it.dn || it.slug || it.id, it.dn || it.id)}</td>
               <td>
                 <div><strong>${esc(it.dn || it.n)}</strong></div>
                 <div class="muted" style="font-size:0.78rem;">대상: ${esc(it.ch || "공용")}${specText ? ` · ${specText}` : ""}</div>
@@ -363,7 +455,7 @@
             </tr>
           `;
         })
-        .join("");
+        .join(""));
     }
 
     function renderSubmissions() {
@@ -371,22 +463,21 @@
       const subs = overviewData?.submissions || [];
       document.getElementById("sub-count-note").textContent = `최근 ${subs.length}건 표시`;
       if (!subs.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty">아직 접수된 응답이 없습니다.</td></tr>';
+        setHtmlIfChanged(tbody, '<tr><td colspan="6" class="empty">아직 접수된 응답이 없습니다.</td></tr>');
         return;
       }
       const metaMap = Object.assign({}, overviewData.emoji_meta || {});
       for (const c of overviewData.custom_emojis || []) {
         if (c && c.id && !metaMap[c.id]) metaMap[c.id] = c;
       }
-      tbody.innerHTML = subs
+      setHtmlIfChanged(tbody, subs
         .map((s) => {
           const chips = (s.emoji_ids || [])
             .slice(0, 24)
             .map((id) => {
               const m = metaMap[id] || {};
-              const p = m.th || m.p || "";
               const tip = m.dn ? `${m.dn} (:${m.slug || id}:)` : id;
-              return p ? `<img class="sub-chip" src="${esc(p)}" title="${esc(tip)}" loading="lazy" />` : `<code>${esc(id)}</code>`;
+              return thumbHtml("sub-chip", [m.th, m.p], m.dn || id, tip);
             })
             .join("");
           const more = s.emoji_ids.length > 24 ? `<span class="muted" style="font-size:0.78rem;align-self:center;">+${s.emoji_ids.length - 24}개</span>` : "";
@@ -404,7 +495,7 @@
             </tr>
           `;
         })
-        .join("");
+        .join(""));
     }
 
     async function loadOverview() {
@@ -421,6 +512,7 @@
         document.getElementById("kpi-catalog").textContent = `전체 ${st.catalog_total.toLocaleString()}종 중 (커스텀 ${(st.custom_count || 0).toLocaleString()}종)`;
         document.getElementById("kpi-db-path").textContent = st.db_path;
         const pubUrl = overviewData.public_url || (overviewData.sync && overviewData.sync.public_url);
+        updateSurveyLink(pubUrl);
         const pubBanner = document.getElementById("public-url-banner");
         const pubLink = document.getElementById("public-url-link");
         if (pubUrl) {
