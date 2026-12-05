@@ -1,0 +1,9 @@
+{
+  "name": "er-emoji-renderer",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@esotericsoftware/spine-webgl": "~4.2.0"
+  }
+}

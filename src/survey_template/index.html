@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>이터널 리턴 이모티콘 선호도 설문조사</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="header-inner">
+      <div class="title-row">
+        <div class="title-block">
+          <h1 id="survey-title">이터널 리턴 이모티콘 선호도 설문조사</h1>
+          <p id="survey-desc" class="subtitle"></p>
+        </div>
+        <div class="header-meta">
+          <span id="client-badge" class="badge">로딩 중...</span>
+          <span id="participants-badge" class="badge hidden">0명 참여</span>
+          <button id="open-upload-btn" class="btn-upload" type="button" title="새 커스텀 이모지 업로드">
+            + 커스텀 업로드
+          </button>
+          <button id="bg-toggle-btn" class="btn-ghost" type="button" title="이모지 카드 배경 밝기 전환">
+            배경: 다크
+          </button>
+          <button id="mobile-filter-btn" class="btn-secondary mobile-only" type="button" aria-expanded="false">
+            필터 ▾
+          </button>
+        </div>
+      </div>
+
+      <div class="controls" id="controls-wrap">
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="all" type="button">전체 <span class="cnt" id="cnt-all">0</span></button>
+          <button class="tab" data-tab="static" type="button">정적 PNG <span class="cnt" id="cnt-static">0</span></button>
+          <button class="tab" data-tab="animated" type="button">동적 GIF <span class="cnt" id="cnt-animated">0</span></button>
+          <button class="tab tab-custom" data-tab="custom" type="button">커스텀 <span class="cnt" id="cnt-custom-tab">0</span></button>
+          <button class="tab tab-selected" data-tab="selected" type="button">선택함 <span class="cnt" id="cnt-selected">0</span></button>
+        </div>
+
+        <div class="mobile-collapsible" id="mobile-collapsible">
+          <div class="macro-bar" id="macro-bar" aria-label="대분류 빠른 필터">
+            <button class="macro-chip active" data-macro="" type="button">전체 분류</button>
+            <button class="macro-chip macro-chip-custom" data-macro="custom" type="button">커스텀 업로드 <span id="cnt-custom">0</span></button>
+            <button class="macro-chip" data-macro="character" type="button">캐릭터</button>
+            <button class="macro-chip" data-macro="collab" type="button">콜라보 · 팩</button>
+            <button class="macro-chip" data-macro="erpass" type="button">ER 패스</button>
+            <button class="macro-chip" data-macro="event" type="button">이벤트</button>
+            <button class="macro-chip" data-macro="season" type="button">시즌 · 이스포츠 · 랭크</button>
+            <button class="macro-chip" data-macro="misc" type="button">크리에이터 · 기본</button>
+          </div>
+
+          <div class="filter-row">
+            <div class="search-wrap">
+              <input
+                id="search-input"
+                type="search"
+                placeholder="캐릭터명, 입수 경로(시즌패스·ER패스·콜라보), 코드명(:er_...), 커스텀 검색..."
+                autocomplete="off"
+              />
+            </div>
+            <select id="category-select" aria-label="카테고리 필터">
+              <option value="">전체 캐릭터 / 카테고리</option>
+            </select>
+            <select id="grade-select" aria-label="등급 필터">
+              <option value="">전체 등급</option>
+              <option value="Custom">커스텀 (Custom)</option>
+              <option value="Legendary">Legendary</option>
+              <option value="Rare">Rare</option>
+              <option value="Common">Common</option>
+            </select>
+            <select id="group-select" aria-label="그룹 보기">
+              <option value="category">그룹: 캐릭터·시리즈별</option>
+              <option value="macro">그룹: 대분류별</option>
+              <option value="type">그룹: 정적/동적별</option>
+              <option value="grade">그룹: 등급별</option>
+              <option value="none">그룹 없음 (한눈에)</option>
+            </select>
+            <select id="sort-select" aria-label="정렬 기준">
+              <option value="newest">정렬: 최신순</option>
+              <option value="oldest">정렬: 오래된순</option>
+              <option value="anim_first">정렬: 동적(GIF) 우선</option>
+              <option value="category">정렬: 카테고리 가나다순</option>
+              <option value="grade_desc">정렬: 등급 높은순</option>
+              <option value="id_asc">정렬: 코드(ID)순</option>
+            </select>
+            <div class="size-toggle" aria-label="카드 크기">
+              <button type="button" data-size="sm" title="작게">S</button>
+              <button type="button" data-size="md" class="active" title="보통">M</button>
+              <button type="button" data-size="lg" title="크게">L</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="status-bar">
+          <div class="status-left">
+            <span id="result-status">불러오는 중...</span>
+            <button id="collapse-all-btn" class="btn-link" type="button">모두 접기</button>
+          </div>
+          <span id="limit-hint" class="limit-hint"></span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+    <div id="emoji-container" class="emoji-container size-md"></div>
+    <div id="empty-state" class="empty-state hidden">조건에 맞는 이모티콘이 없습니다.</div>
+    <div id="load-more-sentinel" class="sentinel"></div>
+  </main>
+
+  <!-- 하단 고정 선택 바 -->
+  <div class="bottom-bar" id="bottom-bar">
+    <div class="bottom-inner">
+      <div class="selection-summary">
+        <strong id="sel-total-text">0개 선택됨</strong>
+        <span id="sel-detail-text" class="muted">(정적 0 · 동적 0)</span>
+        <span id="submitted-pill" class="badge hidden">제출 완료됨 (수정 가능)</span>
+      </div>
+      <div class="bottom-actions">
+        <button id="clear-btn" class="btn-ghost" type="button" disabled>초기화</button>
+        <button id="review-btn" class="btn-secondary" type="button" disabled>선택 목록 보기</button>
+        <button id="open-submit-btn" class="btn-primary" type="button" disabled>설문 제출하기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 확대 미리보기 모달 -->
+  <div id="zoom-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="zoom-modal"></div>
+    <div class="modal-card zoom-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="zoom-title"></h2>
+          <p id="zoom-meta" class="muted"></p>
+        </div>
+        <button class="icon-close" type="button" data-close="zoom-modal" aria-label="닫기">&times;</button>
+      </div>
+      <div class="zoom-stage" id="zoom-stage">
+        <img id="zoom-img" alt="" />
+      </div>
+      <div class="zoom-info-grid">
+        <div class="zoom-info-row"><span class="z-label">캐릭터 / 대상</span><span id="zoom-char" class="z-val">-</span></div>
+        <div class="zoom-info-row"><span class="z-label">입수 경로</span><span id="zoom-source" class="z-val">-</span></div>
+        <div id="zoom-tags-row" class="zoom-info-row hidden"><span class="z-label">관련 태그</span><div id="zoom-tags" class="zoom-tags-wrap"></div></div>
+        <div class="zoom-info-row"><span class="z-label">디스코드 코드</span><code id="zoom-slug" class="code-pill"></code></div>
+        <div class="zoom-info-row"><span class="z-label">원본 ID</span><code id="zoom-id" class="code-pill"></code></div>
+        <div id="zoom-spec-row" class="zoom-info-row hidden"><span class="z-label">디스코드 규격</span><span id="zoom-spec" class="z-val">-</span></div>
+        <div id="zoom-uploader-row" class="zoom-info-row hidden"><span class="z-label">업로더</span><span id="zoom-uploader" class="z-val">-</span></div>
+      </div>
+      <div class="modal-footer">
+        <span id="zoom-type-badge" class="badge"></span>
+        <button id="zoom-select-btn" class="btn-primary" type="button">선택하기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 커스텀 이모지 업로드 모달 -->
+  <div id="upload-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="upload-modal"></div>
+    <div class="modal-card upload-card">
+      <div class="modal-header">
+        <div>
+          <h2>커스텀 이모지 업로드</h2>
+          <p class="muted">정사각형 프레임을 확대·축소·이동해 맞추면 디스코드 규격(128×128 · ≤256KB)으로 자동 압축됩니다.</p>
+        </div>
+        <button class="icon-close" type="button" data-close="upload-modal" aria-label="닫기">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <input id="upload-file-input" type="file" accept="image/png,image/gif,image/webp,image/jpeg" class="hidden" />
+
+        <!-- 파일 선택 전 드롭존 -->
+        <div id="upload-dropzone" class="upload-dropzone" tabindex="0">
+          <div class="upload-placeholder">
+            <div class="upload-icon">🖼️</div>
+            <div><strong>클릭하거나 이미지를 드래그 & 드롭하세요</strong></div>
+            <div class="muted" style="font-size:0.8rem;">PNG · GIF(움짤) · WEBP · JPG 지원 / 대용량 파일 자동 리사이징·압축</div>
+          </div>
+        </div>
+
+        <!-- 파일 선택 후 정사각형 프레임 Adjust 편집기 -->
+        <div id="crop-editor-wrap" class="crop-editor-wrap hidden">
+          <div class="crop-stage-col">
+            <div id="crop-viewport" class="crop-viewport" title="드래그하여 이동, 휠로 확대/축소">
+              <img id="crop-img" alt="프레임 미리보기" draggable="false" />
+              <div class="crop-grid-overlay" aria-hidden="true"></div>
+            </div>
+            <div id="crop-hint-text" class="crop-hint-text">드래그로 위치 이동 · 프레임 경계 자동 고정 스냅</div>
+          </div>
+
+          <div class="crop-controls-col">
+            <div class="crop-file-bar">
+              <div id="upload-file-name" class="upload-file-name"></div>
+              <div id="upload-file-info" class="muted" style="font-size:0.78rem;"></div>
+            </div>
+
+            <div class="crop-slider-row">
+              <label for="crop-zoom-slider">확대 / 축소</label>
+              <span id="crop-zoom-val" class="crop-zoom-val">100%</span>
+            </div>
+            <input id="crop-zoom-slider" type="range" min="1.0" max="4.0" step="0.01" value="1.0" />
+
+            <div class="crop-preset-btns">
+              <button id="crop-snap-btn" class="btn-ghost btn-xs crop-snap-btn active" type="button" aria-pressed="true" title="이미지 가로·세로 최소 크기를 프레임에 고정하고 경계에 자동 스냅합니다 (디스코드 방식)">프레임 고정: ON</button>
+              <button id="crop-cover-btn" class="btn-ghost btn-xs" type="button">꽉 채우기</button>
+              <button id="crop-contain-btn" class="btn-ghost btn-xs" type="button">전체 맞추기</button>
+              <button id="crop-center-btn" class="btn-ghost btn-xs" type="button">중앙 정렬</button>
+              <button id="crop-bg-btn" class="btn-ghost btn-xs" type="button">배경 전환</button>
+            </div>
+
+            <div class="crop-discord-pill">
+              ✓ 저장 시 <strong>128×128 정사각형 · ≤256KB</strong> 디스코드 규격으로 자동 압축
+            </div>
+
+            <button id="upload-change-btn" class="btn-link" type="button" style="align-self:flex-start;padding:0;">
+              다른 이미지 파일 선택하기
+            </button>
+          </div>
+        </div>
+
+        <div class="upload-form-grid">
+          <div class="form-field">
+            <label for="upload-dn-input">이모지 이름 (선택)</label>
+            <input id="upload-dn-input" type="text" maxlength="24" placeholder="비워두면 파일명/자동 번호 지정" />
+          </div>
+
+          <div class="form-field">
+            <label for="upload-char-select">캐릭터 / 대상 (선택 · 자동 감지)</label>
+            <select id="upload-char-select">
+              <option value="공용">자동 감지 (이름·태그 기반)</option>
+              <option value="__custom__">직접 입력...</option>
+            </select>
+            <input id="upload-char-custom" type="text" maxlength="20" placeholder="대상 이름 직접 입력 (예: 윌슨, 곰)" class="hidden" style="margin-top:6px;" />
+          </div>
+        </div>
+
+        <div class="form-field">
+          <label for="upload-tags-input">관련 태그 (선택 · 검색 및 자동 분류용)</label>
+          <input id="upload-tags-input" type="text" maxlength="120" placeholder="예: #따봉 #웃음 #밈 #샬럿 (쉼표·공백·#으로 구분, 최대 10개)" />
+        </div>
+
+        <div class="upload-form-grid">
+          <div class="form-field">
+            <label for="upload-slug-input">디스코드 코드명 (선택 · 비우면 자동 생성)</label>
+            <div class="slug-input-wrap">
+              <span class="slug-prefix">custom_</span>
+              <input id="upload-slug-input" type="text" maxlength="25" placeholder="자동 생성 또는 영문/숫자/_" autocomplete="off" />
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label for="upload-nick-input">업로더 닉네임 (선택)</label>
+            <input id="upload-nick-input" type="text" maxlength="60" placeholder="예: 실험체#1234" />
+          </div>
+        </div>
+
+        <div class="slug-preview-row">
+          <span>표시명 미리보기: <strong id="upload-live-dn">자동 생성</strong></span>
+          <span>코드: <code id="upload-live-slug">:custom_자동생성:</code></span>
+        </div>
+
+        <label class="upload-check-row">
+          <input id="upload-autoselect" type="checkbox" checked />
+          <span>업로드 완료 후 바로 내 선택 목록에 자동 추가</span>
+        </label>
+
+        <div id="upload-error" class="form-error hidden"></div>
+      </div>
+
+      <div class="modal-footer submit-footer">
+        <span class="muted" style="font-size:0.8rem;">이름·태그·코드는 모두 선택사항이며, 커스텀 섹션에 자동 분류됩니다.</span>
+        <div class="submit-footer-right">
+          <button class="btn-secondary" type="button" data-close="upload-modal">취소</button>
+          <button id="confirm-upload-btn" class="btn-primary" type="button">업로드 등록</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 제출 & 선택 목록 확인 모달 -->
+  <div id="submit-modal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-backdrop" data-close="submit-modal"></div>
+    <div class="modal-card submit-card">
+      <div class="modal-header">
+        <div>
+          <h2>선택한 이모티콘 확인 및 제출</h2>
+          <p id="submit-summary" class="muted"></p>
+        </div>
+        <button class="icon-close" type="button" data-close="submit-modal" aria-label="닫기">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div id="selected-preview-list" class="selected-preview-list"></div>
+
+        <div id="nickname-field" class="form-field">
+          <label for="nickname-input" id="nickname-label">닉네임 / 디스코드 ID (선택)</label>
+          <input id="nickname-input" type="text" maxlength="60" />
+        </div>
+
+        <div id="comment-field" class="form-field">
+          <label for="comment-input" id="comment-label">추가 의견 (선택)</label>
+          <textarea id="comment-input" rows="3" maxlength="500"></textarea>
+        </div>
+
+        <div id="submit-error" class="form-error hidden"></div>
+        <div id="submit-success" class="form-success hidden"></div>
+      </div>
+
+      <div class="modal-footer submit-footer">
+        <button id="copy-ids-btn" class="btn-ghost" type="button">선택 ID 복사</button>
+        <div class="submit-footer-right">
+          <button class="btn-secondary" type="button" data-close="submit-modal">더 고르기</button>
+          <button id="confirm-submit-btn" class="btn-primary" type="button">제출하기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+/.venv/
+/.cache/
+__pycache__/
+*.pyc
+renderer/node_modules/
+/output/
+/survey/assets/
+/data/
+/remote_admin.json
+*.zip
+*.log
+*.tmp
+Thumbs.db
+.DS_Store

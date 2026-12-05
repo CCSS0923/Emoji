@@ -1,0 +1,506 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>관리자 집계 대시보드 — 이터널 리턴 이모티콘 설문</title>
+  <style>
+    :root {
+      --bg: #0f1218;
+      --surface: #171c26;
+      --surface-2: #1f2634;
+      --border: #2a3346;
+      --text: #eef2f8;
+      --muted: #9aa7bd;
+      --accent: #38bdf8;
+      --accent-strong: #0ea5e9;
+      --danger: #f87171;
+      --success: #34d399;
+      --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Pretendard", "Malgun Gothic", "Segoe UI", sans-serif;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1320px; margin: 0 auto; padding: 20px 18px 60px; }
+    header {
+      display: flex; justify-content: space-between; align-items: flex-start;
+      gap: 12px; flex-wrap: wrap; margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 1.4rem; }
+    .sub { color: var(--muted); font-size: 0.88rem; margin: 4px 0 0; }
+    .top-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .btn {
+      height: 36px; padding: 0 13px; border-radius: 9px; font-size: 0.86rem; font-weight: 600;
+      cursor: pointer; border: 1px solid var(--border); background: var(--surface-2); color: var(--text);
+      text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn-primary { background: var(--accent-strong); border-color: var(--accent); color: #05131c; }
+    .btn-danger { background: rgba(248,113,113,0.14); border-color: rgba(248,113,113,0.45); color: #fecaca; }
+    .kpis {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 12px; margin-bottom: 18px;
+    }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px;
+    }
+    .kpi-label { color: var(--muted); font-size: 0.82rem; }
+    .kpi-val { font-size: 1.65rem; font-weight: 800; margin-top: 4px; color: var(--accent); }
+    .kpi-sub { color: var(--muted); font-size: 0.78rem; margin-top: 3px; word-break: break-all; }
+    .panel {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 16px; margin-bottom: 18px;
+    }
+    .panel-head {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 10px; flex-wrap: wrap; margin-bottom: 12px;
+    }
+    .panel-head h2 { margin: 0; font-size: 1.05rem; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    input, select {
+      height: 36px; background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
+      color: var(--text); padding: 0 10px; font-size: 0.88rem;
+    }
+    .zip-box {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 8px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border);
+    }
+    .zip-box input { width: 68px; height: 28px; text-align: center; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { padding: 9px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+    th { color: var(--muted); font-size: 0.8rem; font-weight: 600; }
+    .thumb {
+      width: 48px; height: 48px; object-fit: contain;
+      background: #1f2634; border-radius: 8px; padding: 3px; display: block;
+    }
+    .tag {
+      display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 0.72rem; font-weight: 700;
+    }
+    .tag-a { background: rgba(56,189,248,0.2); color: #7dd3fc; }
+    .tag-s { background: rgba(148,163,184,0.2); color: #cbd5e1; }
+    .tag-c { background: rgba(52,211,153,0.2); color: #6ee7b7; }
+    .bar-wrap { width: 140px; height: 8px; background: var(--bg); border-radius: 999px; overflow: hidden; }
+    .bar-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+    .sub-chips { display: flex; flex-wrap: wrap; gap: 4px; max-width: 520px; }
+    .sub-chip {
+      width: 34px; height: 34px; border-radius: 6px; background: var(--bg);
+      border: 1px solid var(--border); padding: 2px; object-fit: contain;
+    }
+    .muted { color: var(--muted); }
+    code { font-family: ui-monospace, Consolas, monospace; font-size: 0.82rem; color: #cbd5e1; }
+    .empty { text-align: center; padding: 36px; color: var(--muted); }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>관리자 실시간 집계 대시보드</h1>
+        <p class="sub" id="admin-sub">로컬 PC / 내부 LAN 전용 페이지 — 외부 공유 링크에서는 접근이 자동 차단됩니다.</p>
+      </div>
+      <div class="top-actions">
+        <button class="btn btn-primary hidden" id="sync-now-btn" type="button">지금 즉시 동기화</button>
+        <label class="btn" style="cursor:pointer;">
+          <input type="checkbox" id="auto-refresh" checked style="height:auto;width:auto;margin:0;" />
+          5초 자동 새로고침
+        </label>
+        <button class="btn" id="refresh-btn" type="button">새로고침</button>
+        <a class="btn" href="/" target="_blank">설문 페이지 열기</a>
+      </div>
+    </header>
+
+    <div id="public-url-banner" class="panel hidden" style="padding:11px 14px;border-color:rgba(52,211,153,0.45);background:rgba(52,211,153,0.08);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+        <span style="font-size:0.84rem;font-weight:700;color:#6ee7b7;">외부 공유 링크</span>
+        <a id="public-url-link" href="#" target="_blank" rel="noopener" style="color:#ecfdf5;font-family:ui-monospace,Consolas,monospace;font-size:0.9rem;word-break:break-all;"></a>
+      </div>
+      <button id="copy-public-url-btn" class="btn btn-primary" style="height:30px;padding:0 12px;" type="button">링크 복사</button>
+    </div>
+
+    <div id="sync-banner" class="panel hidden" style="padding:10px 14px;border-color:rgba(56,189,248,0.45);background:rgba(56,189,248,0.08);">
+      <span id="sync-banner-text" style="font-size:0.88rem;color:#7dd3fc;"></span>
+    </div>
+
+    <section class="kpis">
+      <div class="kpi">
+        <div class="kpi-label">총 응답자 수</div>
+        <div class="kpi-val" id="kpi-subs">0</div>
+        <div class="kpi-sub" id="kpi-last">최근 응답 없음</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">총 득표 수 (선택 합계)</div>
+        <div class="kpi-val" id="kpi-votes">0</div>
+        <div class="kpi-sub" id="kpi-split">정적 0 · 동적 0</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">1표 이상 득표 이모티콘</div>
+        <div class="kpi-val" id="kpi-unique">0</div>
+        <div class="kpi-sub" id="kpi-catalog">전체 0종 중</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">로컬 SQLite DB</div>
+        <div class="kpi-val" style="font-size:1rem;color:var(--success);margin-top:8px;">연결됨 (WAL)</div>
+        <div class="kpi-sub" id="kpi-db-path">data/survey.db</div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>내보내기 & 원본 파일 추출</h2>
+      </div>
+      <div class="toolbar">
+        <a class="btn btn-primary" href="/api/admin/export/top.zip?type=discord_100_100">
+          디스코드용 정적100 + 동적100 ZIP (≤256KB)
+        </a>
+        <a class="btn" href="/api/admin/export/ranking.csv">득표 순위 CSV (Excel)</a>
+        <a class="btn" href="/api/admin/export/submissions.csv">개별 응답 CSV (Excel)</a>
+        <a class="btn" href="/api/admin/export/backup.json">전체 DB JSON 백업</a>
+        <a class="btn" href="/api/admin/export/db">SQLite DB (.db)</a>
+        <div class="zip-box">
+          <span class="muted" style="font-size:0.82rem;">상위</span>
+          <input id="zip-limit" type="number" min="1" max="500" value="100" />
+          <select id="zip-type" style="height:28px;">
+            <option value="all">전체</option>
+            <option value="static">정적 PNG만</option>
+            <option value="animated">동적 GIF만</option>
+          </select>
+          <label class="muted" style="font-size:0.8rem;display:inline-flex;align-items:center;gap:4px;cursor:pointer;">
+            <input id="zip-discord" type="checkbox" checked style="width:auto;height:auto;margin:0;" />
+            256KB압축
+          </label>
+          <button id="download-zip-btn" class="btn" style="height:28px;" type="button">
+            ZIP 다운로드
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>실시간 득표 순위</h2>
+        <div class="toolbar">
+          <input id="rank-search" type="search" placeholder="캐릭터/표시명/입수경로/코드 검색..." />
+          <select id="rank-type">
+            <option value="all">전체 (정적+동적)</option>
+            <option value="s">정적 PNG만</option>
+            <option value="a">동적 GIF만</option>
+            <option value="custom">커스텀 업로드만</option>
+          </select>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:56px;">순위</th>
+              <th style="width:64px;">미리보기</th>
+              <th>이모티콘명 / 코드</th>
+              <th>캐릭터 · 입수 경로</th>
+              <th>구분</th>
+              <th>득표수</th>
+              <th>응답자 대비 비율</th>
+            </tr>
+          </thead>
+          <tbody id="rank-tbody">
+            <tr><td colspan="7" class="empty">로딩 중...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>커스텀 업로드 이모지 관리</h2>
+        <span class="muted" id="custom-count-note">0종 등록됨</span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:64px;">미리보기</th>
+              <th>표시명 / 대상</th>
+              <th>디스코드 코드</th>
+              <th>구분</th>
+              <th>업로더 / 등록 시각</th>
+              <th>득표수</th>
+              <th style="width:72px;">관리</th>
+            </tr>
+          </thead>
+          <tbody id="custom-tbody">
+            <tr><td colspan="7" class="empty">등록된 커스텀 이모지가 없습니다.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>최근 개별 응답 내역</h2>
+        <span class="muted" id="sub-count-note"></span>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:50px;">#</th>
+              <th style="width:155px;">제출/수정 시각</th>
+              <th style="width:140px;">닉네임</th>
+              <th>선택 이모티콘</th>
+              <th>추가 의견</th>
+              <th style="width:72px;">관리</th>
+            </tr>
+          </thead>
+          <tbody id="subs-tbody">
+            <tr><td colspan="6" class="empty">로딩 중...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    let overviewData = null;
+
+    function esc(s) {
+      return String(s ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderRanking() {
+      const tbody = document.getElementById("rank-tbody");
+      if (!overviewData) return;
+      const q = (document.getElementById("rank-search").value || "").trim().toLowerCase();
+      const tf = document.getElementById("rank-type").value;
+      const totalSubs = Math.max(1, overviewData.stats.total_submissions);
+
+      const rows = (overviewData.ranking || []).filter((r) => {
+        if (tf === "custom" && !r.custom) return false;
+        if ((tf === "s" || tf === "a") && r.t !== tf) return false;
+        if (q && !`${r.id} ${r.dn || ""} ${r.ch || ""} ${r.src || ""} ${r.slug || ""} ${r.ck || ""} ${r.c || ""}`.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      if (!rows.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">아직 집계된 득표가 없습니다.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = rows
+        .slice(0, 300)
+        .map((r, i) => {
+          const pct = Math.min(100, Math.round((r.votes / totalSubs) * 100));
+          const tag = r.t === "a" ? '<span class="tag tag-a">동적 GIF</span>' : '<span class="tag tag-s">정적 PNG</span>';
+          const customTag = r.custom ? ' <span class="tag tag-c">커스텀</span>' : "";
+          const dn = r.dn || r.id;
+          const slug = r.slug ? `:${r.slug}:` : r.id;
+          const srcText = r.src || r.ck || r.c || "-";
+          return `
+            <tr>
+              <td><strong>#${i + 1}</strong></td>
+              <td><img class="thumb" src="${esc(r.p)}" loading="lazy" alt="" /></td>
+              <td>
+                <div><strong>${esc(dn)}</strong>${customTag}</div>
+                <div style="margin-top:2px;"><code>${esc(slug)}</code> <span class="muted" style="font-size:0.74rem;">(${esc(r.id)})</span></div>
+              </td>
+              <td>
+                <div>${esc(r.ch || r.ck || r.c || "-")}</div>
+                <div class="muted" style="font-size:0.78rem;">${esc(srcText)}</div>
+              </td>
+              <td>${tag}</td>
+              <td><strong>${r.votes}표</strong></td>
+              <td>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <div class="bar-wrap"><div class="bar-fill" style="width:${pct}%"></div></div>
+                  <span class="muted">${pct}%</span>
+                </div>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+
+    function renderCustomEmojis() {
+      const tbody = document.getElementById("custom-tbody");
+      const list = overviewData?.custom_emojis || [];
+      document.getElementById("custom-count-note").textContent = `${list.length.toLocaleString()}종 등록됨`;
+      if (!list.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">등록된 커스텀 이모지가 없습니다.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = list
+        .map((it) => {
+          const tag = it.t === "a" ? '<span class="tag tag-a">동적 GIF</span>' : '<span class="tag tag-s">정적 PNG</span>';
+          const tagBadges = (it.tags || []).map((t) => `<span class="tag tag-c" style="margin-right:3px;">#${esc(t)}</span>`).join("");
+          const specText = it.file_size ? `${esc(it.dimensions || "128x128")} · ${(it.file_size / 1024).toFixed(1)} KB` : "";
+          return `
+            <tr>
+              <td><img class="thumb" src="${esc(it.p)}" loading="lazy" alt="" /></td>
+              <td>
+                <div><strong>${esc(it.dn || it.n)}</strong></div>
+                <div class="muted" style="font-size:0.78rem;">대상: ${esc(it.ch || "공용")}${specText ? ` · ${specText}` : ""}</div>
+                ${tagBadges ? `<div style="margin-top:3px;">${tagBadges}</div>` : ""}
+              </td>
+              <td><code>:${esc(it.slug)}:</code></td>
+              <td>${tag}</td>
+              <td>
+                <div>${esc(it.uploader || "(익명)")}</div>
+                <div class="muted" style="font-size:0.76rem;">${esc(it.created_at || "")}</div>
+              </td>
+              <td><strong>${it.votes || 0}표</strong></td>
+              <td>
+                <button class="btn btn-danger" style="height:28px;padding:0 10px;" onclick="deleteCustomEmoji('${esc(it.id)}', '${esc(it.dn || it.slug)}')">삭제</button>
+              </td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+
+    function renderSubmissions() {
+      const tbody = document.getElementById("subs-tbody");
+      const subs = overviewData?.submissions || [];
+      document.getElementById("sub-count-note").textContent = `최근 ${subs.length}건 표시`;
+      if (!subs.length) {
+        tbody.innerHTML = '<tr><td colspan="6" class="empty">아직 접수된 응답이 없습니다.</td></tr>';
+        return;
+      }
+      const metaMap = overviewData.emoji_meta || {};
+      tbody.innerHTML = subs
+        .map((s) => {
+          const chips = (s.emoji_ids || [])
+            .slice(0, 24)
+            .map((id) => {
+              const m = metaMap[id] || {};
+              const p = m.th || m.p || "";
+              const tip = m.dn ? `${m.dn} (:${m.slug || id}:)` : id;
+              return p ? `<img class="sub-chip" src="${esc(p)}" title="${esc(tip)}" loading="lazy" />` : `<code>${esc(id)}</code>`;
+            })
+            .join("");
+          const more = s.emoji_ids.length > 24 ? `<span class="muted" style="font-size:0.78rem;align-self:center;">+${s.emoji_ids.length - 24}개</span>` : "";
+          return `
+            <tr>
+              <td>${s.id}</td>
+              <td class="muted">${esc(s.updated_at)}</td>
+              <td>${esc(s.nickname || "(익명)")}</td>
+              <td>
+                <div class="muted" style="font-size:0.76rem;margin-bottom:4px;">총 ${s.total_count}개 (정적 ${s.static_count} · 동적 ${s.animated_count})</div>
+                <div class="sub-chips">${chips}${more}</div>
+              </td>
+              <td>${esc(s.comment || "-")}</td>
+              <td><button class="btn btn-danger" style="height:28px;padding:0 10px;" onclick="deleteSubmission(${s.id})">삭제</button></td>
+            </tr>
+          `;
+        })
+        .join("");
+    }
+
+    async function loadOverview() {
+      try {
+        const res = await fetch("/api/admin/overview");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        overviewData = await res.json();
+        const st = overviewData.stats;
+        document.getElementById("kpi-subs").textContent = st.total_submissions.toLocaleString();
+        document.getElementById("kpi-last").textContent = st.last_submitted_at ? `최근: ${st.last_submitted_at}` : "최근 응답 없음";
+        document.getElementById("kpi-votes").textContent = st.total_votes.toLocaleString();
+        document.getElementById("kpi-split").textContent = `정적 ${st.static_votes.toLocaleString()} · 동적 ${st.animated_votes.toLocaleString()}`;
+        document.getElementById("kpi-unique").textContent = st.unique_voted_emojis.toLocaleString();
+        document.getElementById("kpi-catalog").textContent = `전체 ${st.catalog_total.toLocaleString()}종 중 (커스텀 ${(st.custom_count || 0).toLocaleString()}종)`;
+        document.getElementById("kpi-db-path").textContent = st.db_path;
+        const pubUrl = overviewData.public_url || (overviewData.sync && overviewData.sync.public_url);
+        const pubBanner = document.getElementById("public-url-banner");
+        const pubLink = document.getElementById("public-url-link");
+        if (pubUrl) {
+          pubLink.href = pubUrl;
+          pubLink.textContent = pubUrl;
+          pubBanner.classList.remove("hidden");
+        } else {
+          pubBanner.classList.add("hidden");
+        }
+        if (overviewData.sync) {
+          const sy = overviewData.sync;
+          const banner = document.getElementById("sync-banner");
+          const txt = document.getElementById("sync-banner-text");
+          const btn = document.getElementById("sync-now-btn");
+          banner.classList.remove("hidden");
+          btn.classList.remove("hidden");
+          if (sy.ok) {
+            txt.style.color = "#7dd3fc";
+            txt.textContent = `원격 서버(${sy.remote_url}) 실시간 동기화 연결됨 · 마지막 동기화: ${sy.last_sync_at || "-"} (${sy.interval_sec}초 주기, 로컬 DB 자동 백업 중)`;
+          } else {
+            txt.style.color = "#fecaca";
+            txt.textContent = `원격 서버(${sy.remote_url}) 연결 대기/오류: ${sy.last_error || "응답 없음"} (마지막 성공: ${sy.last_sync_at || "없음"})`;
+          }
+        }
+        renderRanking();
+        renderCustomEmojis();
+        renderSubmissions();
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    window.deleteSubmission = async function (id) {
+      if (!confirm(`#${id} 응답을 DB에서 삭제할까요?`)) return;
+      const res = await fetch(`/api/admin/submission/${id}`, { method: "DELETE" });
+      if (res.ok) await loadOverview();
+    };
+
+    window.deleteCustomEmoji = async function (id, label) {
+      if (!confirm(`커스텀 이모지 "${label}" (${id})을 삭제할까요?\n연결된 투표 내역과 이미지 파일도 함께 삭제됩니다.`)) return;
+      const res = await fetch(`/api/admin/custom-emoji/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (res.ok) await loadOverview();
+    };
+
+    document.getElementById("copy-public-url-btn").addEventListener("click", () => {
+      const u = document.getElementById("public-url-link").textContent;
+      if (!u) return;
+      const btn = document.getElementById("copy-public-url-btn");
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(u).then(() => {
+          btn.textContent = "복사됨!";
+          setTimeout(() => { btn.textContent = "링크 복사"; }, 1800);
+        });
+      } else {
+        window.prompt("공유 링크를 복사하세요:", u);
+      }
+    });
+    document.getElementById("sync-now-btn").addEventListener("click", async () => {
+      const btn = document.getElementById("sync-now-btn");
+      btn.disabled = true;
+      btn.textContent = "동기화 중...";
+      try {
+        await fetch("/api/admin/sync-now", { method: "POST" });
+        await loadOverview();
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "지금 즉시 동기화";
+      }
+    });
+    document.getElementById("refresh-btn").addEventListener("click", loadOverview);
+    document.getElementById("rank-search").addEventListener("input", renderRanking);
+    document.getElementById("rank-type").addEventListener("change", renderRanking);
+    document.getElementById("download-zip-btn").addEventListener("click", () => {
+      const lim = Math.max(1, Math.min(500, Number(document.getElementById("zip-limit").value) || 100));
+      const tp = document.getElementById("zip-type").value;
+      const dc = document.getElementById("zip-discord").checked ? "1" : "0";
+      window.location.href = `/api/admin/export/top.zip?limit=${lim}&type=${encodeURIComponent(tp)}&discord=${dc}`;
+    });
+
+    loadOverview();
+    setInterval(() => {
+      if (document.getElementById("auto-refresh").checked) loadOverview();
+    }, 5000);
+  </script>
+</body>
+</html>

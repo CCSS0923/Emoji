@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Eternal Return Emoji Renderer</title>
+  <script src="/vendor/spine-webgl.min.js"></script>
+</head>
+<body style="margin:0;background:transparent;">
+<script type="module">
+  import { SpineRunner } from "/spine_runner.js";
+  import { UnityRunner } from "/unity_runner.js";
+
+  async function logRemote(level, text) {
+    try {
+      await fetch("/api/log", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ level, text: String(text) }),
+      });
+    } catch {}
+  }
+
+  async function postRawFrames(name, uint8Array) {
+    const res = await fetch(
+      `/api/frames-raw?name=${encodeURIComponent(name)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: uint8Array,
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Raw frames upload failed (${res.status}) for ${name}`);
+    }
+  }
+
+  async function main() {
+    let okCount = 0;
+    let errCount = 0;
+    try {
+      const manifest = await fetch("/work/jobs.json").then((r) => {
+        if (!r.ok) throw new Error(`Failed to fetch jobs.json: ${r.status}`);
+        return r.json();
+      });
+
+      const outputSize = manifest.outputSize || 256;
+      const jobs = manifest.jobs || [];
+      await logRemote("info", `Starting render of ${jobs.length} animated jobs at ${outputSize}x${outputSize}`);
+
+      const hasSpine = jobs.some((j) => j.kind === "spine");
+      const hasUnity = jobs.some((j) => j.kind === "unity");
+      const spineRunner = hasSpine ? new SpineRunner(outputSize) : null;
+      const unityRunner = hasUnity ? new UnityRunner(outputSize) : null;
+
+      for (const job of jobs) {
+        let info;
+        try {
+          if (job.kind === "spine") {
+            info = await spineRunner.renderJob(job, postRawFrames);
+          } else if (job.kind === "unity") {
+            info = await unityRunner.renderJob(job, postRawFrames);
+          } else {
+            throw new Error(`Unknown job kind: ${job.kind}`);
+          }
+          okCount++;
+        } catch (err) {
+          errCount++;
+          info = {
+            status: "error",
+            kind: job.kind,
+            name: job.name,
+            error: err?.stack || String(err),
+          };
+        }
+        await fetch("/api/job-done", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(info),
+        });
+      }
+
+      await fetch("/api/all-done", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ okCount, errCount, total: jobs.length }),
+      });
+    } catch (fatal) {
+      await logRemote("error", fatal?.stack || String(fatal));
+      await fetch("/api/all-done", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ okCount, errCount, fatalError: String(fatal) }),
+      });
+    }
+  }
+
+  main();
+</script>
+</body>
+</html>

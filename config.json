@@ -1,0 +1,9 @@
+{
+  "game_dir": "",
+  "output_dir": "output",
+  "fps": 25,
+  "animated_size": 256,
+  "extract_extra_atlas": true,
+  "keep_frames": false,
+  "alpha_threshold": 96
+}
