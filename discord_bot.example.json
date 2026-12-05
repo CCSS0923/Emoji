@@ -1,0 +1,16 @@
+{
+  "bot_token": "여기에_디스코드_봇_토큰을_입력하세요",
+  "guild_id": 0,
+  "log_channel_id": 0,
+  "survey_server_url": "http://127.0.0.1:8080",
+  "db_path": "data/survey.db",
+  "min_votes": 2,
+  "max_static": 100,
+  "max_animated": 100,
+  "sync_interval_sec": 60,
+  "max_adds_per_sync": 20,
+  "auto_sync_enabled": true,
+  "dry_run": false,
+  "protected_names": [],
+  "managed_state_path": "data/discord_bot_state.json"
+}

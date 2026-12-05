@@ -15,7 +15,7 @@ from typing import Optional
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ZIP_PATH = PROJECT_ROOT / "er_emoji_survey_laptop.zip"
 
-LAPTOP_REQUIREMENTS = "Pillow>=10.0.0\r\nnumpy>=1.24.0\r\n"
+LAPTOP_REQUIREMENTS = "Pillow>=10.0.0\r\nnumpy>=1.24.0\r\ndiscord.py>=2.4.0\r\n"
 
 LAPTOP_START_BAT = (
     "@echo off\r\n"
@@ -170,10 +170,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         zf.writestr(f"{root_prefix}/README_LAPTOP.txt", LAPTOP_README.encode("utf-8"))
         file_count += 5
 
-        for src_rel in ("src/__init__.py", "src/emoji_naming.py", "src/survey_server.py", "src/run_public_survey.py"):
+        for src_rel in (
+            "src/__init__.py",
+            "src/emoji_naming.py",
+            "src/survey_server.py",
+            "src/run_public_survey.py",
+            "src/discord_bot.py",
+            "discord_bot.example.json",
+            "start_discord_bot.bat",
+        ):
             src_file = PROJECT_ROOT / src_rel
-            zf.write(src_file, arcname=f"{root_prefix}/{src_rel}")
-            file_count += 1
+            if src_file.exists():
+                zf.write(src_file, arcname=f"{root_prefix}/{src_rel}")
+                file_count += 1
 
         # 2. Survey web app & all 1,595 optimized emoji assets (stored uncompressed for already-compressed png/webp for speed!)
         for fpath in sorted(survey_dir.rglob("*")):
