@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import csv
 import dataclasses
 import io
 import json
@@ -17,6 +18,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -41,7 +43,9 @@ from .survey_server import (
 
 DEFAULT_BOT_CONFIG_PATH = PROJECT_ROOT / "discord_bot.json"
 DEFAULT_STATE_PATH = PROJECT_ROOT / "data" / "discord_bot_state.json"
+DEFAULT_USAGE_DB_PATH = PROJECT_ROOT / "data" / "emoji_usage.db"
 VALID_DISCORD_EMOJI_NAME_RE = re.compile(r"^[a-zA-Z0-9_]{2,32}$")
+CUSTOM_EMOJI_TAG_RE = re.compile(r"<(a?):([a-zA-Z0-9_]{2,32}):(\d{15,22})>")
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +69,7 @@ class BotConfig:
     dry_run: bool = False
     protected_names: list[str] = dataclasses.field(default_factory=list)
     managed_state_path: str = "data/discord_bot_state.json"
+    usage_db_path: str = "data/emoji_usage.db"
 
     @classmethod
     def load(cls, path: Path) -> "BotConfig":
@@ -86,6 +91,7 @@ class BotConfig:
             dry_run=bool(raw.get("dry_run", False)),
             protected_names=[str(x).strip() for x in (raw.get("protected_names") or []) if str(x).strip()],
             managed_state_path=str(raw.get("managed_state_path", "data/discord_bot_state.json")).strip(),
+            usage_db_path=str(raw.get("usage_db_path", "data/emoji_usage.db")).strip(),
         )
         return cfg
 
@@ -165,6 +171,290 @@ class ManagedStateStore:
         if str(discord_emoji_id) in self.managed:
             self.managed.pop(str(discord_emoji_id), None)
             self.save()
+
+
+# ---------------------------------------------------------------------------
+# Emoji Usage Statistics Store (SQLite WAL)
+# ---------------------------------------------------------------------------
+
+
+def extract_custom_emojis_from_text(content: str) -> list[tuple[str, str, bool]]:
+    """Extract all custom Discord emoji tags from message content as (emoji_id, name, animated)."""
+    if not content or "<" not in content:
+        return []
+    out: list[tuple[str, str, bool]] = []
+    for m in CUSTOM_EMOJI_TAG_RE.finditer(content):
+        is_anim = bool(m.group(1))
+        name = m.group(2)
+        eid = m.group(3)
+        out.append((eid, name, is_anim))
+    return out
+
+
+class EmojiUsageStore:
+    """Thread-safe SQLite WAL store tracking server custom emoji usage (messages + reactions)."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        return conn
+
+    def _init_schema(self) -> None:
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS emoji_usage (
+                    emoji_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    animated INTEGER NOT NULL DEFAULT 0,
+                    message_uses INTEGER NOT NULL DEFAULT 0,
+                    reaction_uses INTEGER NOT NULL DEFAULT 0,
+                    total_uses INTEGER NOT NULL DEFAULT 0,
+                    last_used_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_emoji_usage_total
+                    ON emoji_usage(total_uses DESC, animated);
+
+                CREATE TABLE IF NOT EXISTS emoji_usage_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO emoji_usage_meta(key, value) VALUES ('tracking_started_at', ?)",
+                (now,),
+            )
+            conn.commit()
+
+    def record_message_emojis(self, items: list[tuple[str, str, bool]]) -> None:
+        """Increment message_uses & total_uses for every (emoji_id, name, animated) occurrence."""
+        if not items:
+            return
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        counts: dict[str, tuple[str, int, int]] = {}
+        for eid, name, animated in items:
+            prev = counts.get(eid)
+            if prev is None:
+                counts[eid] = (name, 1 if animated else 0, 1)
+            else:
+                counts[eid] = (name, 1 if animated else 0, prev[2] + 1)
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                """
+                INSERT INTO emoji_usage (emoji_id, name, animated, message_uses, reaction_uses, total_uses, last_used_at)
+                VALUES (?, ?, ?, ?, 0, ?, ?)
+                ON CONFLICT(emoji_id) DO UPDATE SET
+                    name = excluded.name,
+                    animated = excluded.animated,
+                    message_uses = emoji_usage.message_uses + excluded.message_uses,
+                    total_uses = emoji_usage.total_uses + excluded.total_uses,
+                    last_used_at = excluded.last_used_at
+                """,
+                [(eid, name, anim, cnt, cnt, now) for eid, (name, anim, cnt) in counts.items()],
+            )
+            conn.commit()
+
+    def record_reaction(self, emoji_id: str, name: str, animated: bool) -> None:
+        """Increment reaction_uses & total_uses by 1."""
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO emoji_usage (emoji_id, name, animated, message_uses, reaction_uses, total_uses, last_used_at)
+                VALUES (?, ?, ?, 0, 1, 1, ?)
+                ON CONFLICT(emoji_id) DO UPDATE SET
+                    name = excluded.name,
+                    animated = excluded.animated,
+                    reaction_uses = emoji_usage.reaction_uses + 1,
+                    total_uses = emoji_usage.total_uses + 1,
+                    last_used_at = excluded.last_used_at
+                """,
+                (str(emoji_id), name, 1 if animated else 0, now),
+            )
+            conn.commit()
+
+    def get_summary(self) -> dict[str, Any]:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_used,
+                    COALESCE(SUM(CASE WHEN animated = 0 THEN 1 ELSE 0 END), 0) AS static_used,
+                    COALESCE(SUM(CASE WHEN animated = 1 THEN 1 ELSE 0 END), 0) AS animated_used,
+                    COALESCE(SUM(total_uses), 0) AS sum_total,
+                    COALESCE(SUM(message_uses), 0) AS sum_msg,
+                    COALESCE(SUM(reaction_uses), 0) AS sum_react
+                FROM emoji_usage
+                WHERE total_uses > 0
+                """
+            ).fetchone()
+            meta = conn.execute(
+                "SELECT value FROM emoji_usage_meta WHERE key = 'tracking_started_at'"
+            ).fetchone()
+        return {
+            "total_used": int(row["total_used"] or 0),
+            "static_used": int(row["static_used"] or 0),
+            "animated_used": int(row["animated_used"] or 0),
+            "sum_total_uses": int(row["sum_total"] or 0),
+            "sum_message_uses": int(row["sum_msg"] or 0),
+            "sum_reaction_uses": int(row["sum_react"] or 0),
+            "tracking_started_at": meta["value"] if meta else "",
+        }
+
+    def get_ranking(self, emoji_type: str = "all", limit: Optional[int] = None) -> list[dict[str, Any]]:
+        """Return emojis with total_uses > 0 ordered by total_uses DESC."""
+        where = "WHERE total_uses > 0"
+        if emoji_type in ("static", "s"):
+            where += " AND animated = 0"
+        elif emoji_type in ("animated", "a"):
+            where += " AND animated = 1"
+
+        sql = f"""
+            SELECT emoji_id, name, animated, message_uses, reaction_uses, total_uses, last_used_at
+            FROM emoji_usage
+            {where}
+            ORDER BY total_uses DESC, message_uses DESC, emoji_id ASC
+        """
+        params: tuple[Any, ...] = ()
+        if limit is not None:
+            sql += " LIMIT ?"
+            params = (max(1, int(limit)),)
+
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [
+            {
+                "emoji_id": str(r["emoji_id"]),
+                "name": str(r["name"]),
+                "animated": bool(r["animated"]),
+                "message_uses": int(r["message_uses"]),
+                "reaction_uses": int(r["reaction_uses"]),
+                "total_uses": int(r["total_uses"]),
+                "last_used_at": str(r["last_used_at"]),
+            }
+            for r in rows
+        ]
+
+    def build_export_rows(
+        self,
+        guild_emojis: list["GuildEmojiInfo"],
+        *,
+        include_unused: bool = True,
+    ) -> list[dict[str, Any]]:
+        live_by_id = {str(e.id): e for e in guild_emojis}
+        used = self.get_ranking("all", limit=None)
+        rows: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+
+        for rank, r in enumerate(used, 1):
+            eid = r["emoji_id"]
+            seen_ids.add(eid)
+            live = live_by_id.get(eid)
+            rows.append(
+                {
+                    "rank": rank,
+                    "type": "동적 GIF" if r["animated"] else "정적 PNG",
+                    "animated": r["animated"],
+                    "name": live.name if live else r["name"],
+                    "emoji_id": eid,
+                    "total_uses": r["total_uses"],
+                    "message_uses": r["message_uses"],
+                    "reaction_uses": r["reaction_uses"],
+                    "on_server": live is not None,
+                    "last_used_at": r["last_used_at"],
+                }
+            )
+
+        if include_unused:
+            unused_live = [e for e in guild_emojis if str(e.id) not in seen_ids]
+            unused_live.sort(key=lambda e: (e.animated, e.name.lower()))
+            for e in unused_live:
+                rows.append(
+                    {
+                        "rank": None,
+                        "type": "동적 GIF" if e.animated else "정적 PNG",
+                        "animated": e.animated,
+                        "name": e.name,
+                        "emoji_id": str(e.id),
+                        "total_uses": 0,
+                        "message_uses": 0,
+                        "reaction_uses": 0,
+                        "on_server": True,
+                        "last_used_at": "",
+                    }
+                )
+        return rows
+
+    def export_csv_bytes(
+        self,
+        guild_emojis: list["GuildEmojiInfo"],
+        *,
+        include_unused: bool = True,
+    ) -> bytes:
+        rows = self.build_export_rows(guild_emojis, include_unused=include_unused)
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(
+            [
+                "순위",
+                "구분",
+                "이모지명",
+                "이모지ID",
+                "총사용횟수",
+                "채팅사용",
+                "반응사용",
+                "현재서버등록",
+                "최근사용시각",
+            ]
+        )
+        for r in rows:
+            w.writerow(
+                [
+                    r["rank"] if r["rank"] is not None else "-",
+                    r["type"],
+                    r["name"],
+                    r["emoji_id"],
+                    r["total_uses"],
+                    r["message_uses"],
+                    r["reaction_uses"],
+                    "Y" if r["on_server"] else "N",
+                    r["last_used_at"],
+                ]
+            )
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    def export_json_bytes(
+        self,
+        guild_name: str,
+        guild_emojis: list["GuildEmojiInfo"],
+        *,
+        include_unused: bool = True,
+    ) -> bytes:
+        summary = self.get_summary()
+        rows = self.build_export_rows(guild_emojis, include_unused=include_unused)
+        payload = {
+            "guild_name": guild_name,
+            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "tracking_started_at": summary["tracking_started_at"],
+            "include_unused": include_unused,
+            "summary": {
+                **summary,
+                "server_emoji_count": len(guild_emojis),
+                "exported_rows": len(rows),
+            },
+            "items": rows,
+        }
+        return json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -607,10 +897,14 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
         return 1
 
     state = ManagedStateStore(cfg.resolve_path(cfg.managed_state_path))
+    usage = EmojiUsageStore(cfg.resolve_path(cfg.usage_db_path))
 
     intents = discord.Intents.default()
     intents.guilds = True
     intents.emojis_and_stickers = True
+    intents.guild_messages = True
+    intents.guild_reactions = True
+    intents.message_content = True
 
     class EmojiSyncBot(discord.Client):
         def __init__(self) -> None:
@@ -619,7 +913,40 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
             self.sync_lock = asyncio.Lock()
             self.cfg = cfg
             self.state = state
+            self.usage = usage
             self.config_path = config_path
+
+        async def on_message(self, message: discord.Message) -> None:
+            if message.author.bot or message.guild is None or message.guild.id != self.cfg.guild_id:
+                return
+            if not message.content:
+                return
+            extracted = extract_custom_emojis_from_text(message.content)
+            if not extracted:
+                return
+            guild_emoji_map = {str(e.id): e for e in message.guild.emojis}
+            matched: list[tuple[str, str, bool]] = []
+            for eid, name, is_anim in extracted:
+                live = guild_emoji_map.get(eid)
+                if live is not None:
+                    matched.append((eid, live.name, live.animated))
+            if matched:
+                await asyncio.to_thread(self.usage.record_message_emojis, matched)
+
+        async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:
+            if payload.guild_id != self.cfg.guild_id or payload.emoji.id is None:
+                return
+            if self.user and payload.user_id == self.user.id:
+                return
+            if payload.member and payload.member.bot:
+                return
+            guild = self.get_guild(self.cfg.guild_id)
+            if guild is None:
+                return
+            live = discord.utils.get(guild.emojis, id=payload.emoji.id)
+            if live is None:
+                return
+            await asyncio.to_thread(self.usage.record_reaction, str(live.id), live.name, live.animated)
 
         async def setup_hook(self) -> None:
             guild_obj = discord.Object(id=self.cfg.guild_id)
@@ -652,6 +979,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                     if lch is not None:
                         print(f"  ▶ 로그 채널       : #{getattr(lch, 'name', lch.id)} (ID: {lch.id})")
             print(f"  ▶ 설문 데이터     : {self.cfg.survey_server_url} (폴백: {self.cfg.db_path})")
+            print(f"  ▶ 사용 통계 DB    : {self.usage.db_path} (채팅 + 반응 실시간 집계 중)")
             print(f"  ▶ 동기화 기준     : 최소 {self.cfg.min_votes}표 이상 · 상위 정적 {self.cfg.max_static} / 동적 {self.cfg.max_animated}")
             print(f"  ▶ 자동 동기화     : {'ON' if self.cfg.auto_sync_enabled else 'OFF'} ({self.cfg.sync_interval_sec}초 주기, 1회 최대 추가 {self.cfg.max_adds_per_sync}개)")
             if self.cfg.dry_run:
@@ -1056,8 +1384,180 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
         )
         await interaction.followup.send(embed=emb, ephemeral=True)
 
+    @bot.tree.command(name="emoji-usage", description="서버 이모티콘 사용 통계를 정적/동적/전체별로 조회합니다 (1회 이상 사용된 이모지만 표시)")
+    @app_commands.describe(
+        emoji_type="조회할 이모티콘 종류 (둘다 / 정적 / 동적)",
+        top_n="상위 몇 위까지 표시할지 (1부터 +1 자연수, 최대 500)",
+        private="True로 설정하면 나에게만 보입니다 (기본: 채널 공개)",
+    )
+    @app_commands.choices(
+        emoji_type=[
+            app_commands.Choice(name="둘다 (정적 + 동적)", value="all"),
+            app_commands.Choice(name="정적 (PNG)", value="static"),
+            app_commands.Choice(name="동적 (GIF)", value="animated"),
+        ]
+    )
+    async def cmd_usage(
+        interaction: discord.Interaction,
+        emoji_type: str = "all",
+        top_n: app_commands.Range[int, 1, 500] = 20,
+        private: bool = False,
+    ) -> None:
+        await interaction.response.defer(ephemeral=private)
+        summary = await asyncio.to_thread(bot.usage.get_summary)
+        all_used_for_type = await asyncio.to_thread(bot.usage.get_ranking, emoji_type, None)
+        max_avail = len(all_used_for_type)
+
+        type_label = {"all": "전체(정적+동적)", "static": "정적(PNG)", "animated": "동적(GIF)"}.get(emoji_type, "전체")
+        guild = interaction.guild
+        live_map = {str(e.id): e for e in guild.emojis} if guild else {}
+        server_total = len(live_map)
+
+        max_info = (
+            f"조회 가능 최대 순위: **{max_avail}위** "
+            f"(1회+ 사용: 전체 {summary['total_used']}개 · 정적 {summary['static_used']}개 · 동적 {summary['animated_used']}개"
+            + (f" / 서버 등록 {server_total}개" if server_total else "")
+            + ")"
+        )
+
+        if max_avail == 0:
+            emb = discord.Embed(
+                title=f"서버 이모티콘 사용 통계 — {type_label}",
+                description=(
+                    f"아직 1회 이상 사용된 **{type_label}** 이모티콘이 없습니다.\n"
+                    f"*(0회 미사용 이모지는 순위에서 제외됩니다)*\n\n{max_info}"
+                ),
+                color=0x94A3B8,
+            )
+            emb.set_footer(text=f"집계 시작: {summary['tracking_started_at'] or '-'}")
+            await interaction.followup.send(embed=emb, ephemeral=private)
+            return
+
+        shown = all_used_for_type[: int(top_n)]
+        lines: list[str] = []
+        for idx, r in enumerate(shown, 1):
+            live = live_map.get(r["emoji_id"])
+            if live is not None:
+                em_str = str(live)
+                nm = live.name
+            else:
+                em_str = "❔"
+                nm = r["name"]
+            kind = "동적" if r["animated"] else "정적"
+            lines.append(
+                f"**#{idx}** {em_str} `:{nm}:` — **{r['total_uses']:,}회** "
+                f"(채팅 {r['message_uses']:,} · 반응 {r['reaction_uses']:,}) `[{kind}]`"
+            )
+
+        note = (
+            f"요청: 상위 **{top_n}위** → 실제 표시: **1~{len(shown)}위** (최대 {max_avail}위까지 가능)"
+            if top_n > max_avail
+            else f"표시: **1~{len(shown)}위** / 최대 **{max_avail}위**까지 조회 가능"
+        )
+        header_line = (
+            f"{note}\n"
+            f"누적 사용: **{summary['sum_total_uses']:,}회** "
+            f"(채팅 {summary['sum_message_uses']:,} · 반응 {summary['sum_reaction_uses']:,}) · "
+            f"1회+ 사용: 정적 {summary['static_used']}개 / 동적 {summary['animated_used']}개\n"
+        )
+
+        # Split cleanly across embeds (25 lines per embed, <=4 embeds per message)
+        page_size = 25
+        embeds: list[discord.Embed] = []
+        for start in range(0, len(lines), page_size):
+            chunk = lines[start : start + page_size]
+            end = start + len(chunk)
+            desc = (header_line + "\n" if start == 0 else "") + "\n".join(chunk)
+            emb = discord.Embed(
+                title=(
+                    f"서버 이모티콘 사용 통계 TOP {len(shown)} — {type_label}"
+                    if start == 0
+                    else f"사용 통계 계속 (#{start + 1}~#{end}) — {type_label}"
+                ),
+                description=desc[:4090],
+                color=0x38BDF8,
+            )
+            if end == len(lines):
+                emb.set_footer(
+                    text=f"집계 시작: {summary['tracking_started_at'] or '-'} · 0회 미사용 이모지 제외 · /emoji-usage top_n:1~{max_avail}"
+                )
+            embeds.append(emb)
+
+        for i in range(0, len(embeds), 4):
+            await interaction.followup.send(embeds=embeds[i : i + 4], ephemeral=private)
+
+    @bot.tree.command(name="emoji-usage-export", description="[관리자 전용] 서버 전체 이모티콘 사용 통계 파일(CSV/JSON)을 다운로드합니다")
+    @app_commands.describe(
+        file_format="다운로드할 파일 형식 (기본: CSV Excel용)",
+        include_unused="True면 0회 미사용 현재 서버 이모지도 파일 하단에 포함 (기본: True)",
+    )
+    @app_commands.choices(
+        file_format=[
+            app_commands.Choice(name="CSV (Excel 호환)", value="csv"),
+            app_commands.Choice(name="JSON (원본 데이터)", value="json"),
+        ]
+    )
+    @app_commands.default_permissions(administrator=True)
+    async def cmd_usage_export(
+        interaction: discord.Interaction,
+        file_format: str = "csv",
+        include_unused: bool = True,
+    ) -> None:
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("이 명령어는 서버 **관리자(Administrator)** 권한이 필요합니다.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild or await bot._get_target_guild()
+        if guild is None:
+            await interaction.followup.send("서버 정보를 불러올 수 없습니다.", ephemeral=True)
+            return
+
+        try:
+            live_emojis = await guild.fetch_emojis()
+        except Exception:
+            live_emojis = list(guild.emojis)
+        guild_infos = [GuildEmojiInfo(id=e.id, name=e.name, animated=e.animated) for e in live_emojis]
+
+        summary = await asyncio.to_thread(bot.usage.get_summary)
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        if file_format == "json":
+            raw = await asyncio.to_thread(
+                bot.usage.export_json_bytes, guild.name, guild_infos, include_unused=include_unused
+            )
+            fname = f"emoji_usage_stats_{ts}.json"
+        else:
+            raw = await asyncio.to_thread(
+                bot.usage.export_csv_bytes, guild_infos, include_unused=include_unused
+            )
+            fname = f"emoji_usage_stats_{ts}.csv"
+
+        used_ids = {r["emoji_id"] for r in await asyncio.to_thread(bot.usage.get_ranking, "all", None)}
+        unused_cnt = sum(1 for e in guild_infos if str(e.id) not in used_ids)
+
+        dfile = discord.File(io.BytesIO(raw), filename=fname)
+        msg = (
+            f"📊 **{guild.name} 전체 이모티콘 사용 통계 내보내기 완료**\n"
+            f"- 집계 시작: `{summary['tracking_started_at'] or '-'}`\n"
+            f"- 누적 사용 횟수: **{summary['sum_total_uses']:,}회** "
+            f"(채팅 {summary['sum_message_uses']:,} · 반응 {summary['sum_reaction_uses']:,})\n"
+            f"- 1회 이상 사용: **{summary['total_used']}개** "
+            f"(정적 {summary['static_used']} · 동적 {summary['animated_used']})\n"
+            f"- 현재 서버 0회 미사용: **{unused_cnt}개** "
+            f"({'파일에 포함됨' if include_unused else '제외됨'})"
+        )
+        await interaction.followup.send(content=msg, file=dfile, ephemeral=True)
+
     try:
         bot.run(cfg.bot_token)
+    except discord.PrivilegedIntentsRequired:
+        print("=" * 68)
+        print("[error] Discord Developer Portal에서 'Message Content Intent'를 켜주세요!")
+        print("  설정 경로: Developer Portal → 애플리케이션 선택 → 봇(Bot) 탭")
+        print("            → Privileged Gateway Intents → 'Message Content Intent' ON → 저장")
+        print("  (채팅 메시지의 이모지 사용 횟수를 집계하기 위해 필수입니다)")
+        print("=" * 68)
+        return 1
     except discord.LoginFailure:
         print("[error] 디스코드 봇 토큰이 올바르지 않습니다. discord_bot.json 의 bot_token 을 확인하세요.")
         return 1

@@ -12,5 +12,6 @@
   "auto_sync_enabled": true,
   "dry_run": false,
   "protected_names": [],
-  "managed_state_path": "data/discord_bot_state.json"
+  "managed_state_path": "data/discord_bot_state.json",
+  "usage_db_path": "data/emoji_usage.db"
 }
