@@ -48,6 +48,8 @@ DEFAULT_STATE_PATH = PROJECT_ROOT / "data" / "discord_bot_state.json"
 DEFAULT_USAGE_DB_PATH = PROJECT_ROOT / "data" / "emoji_usage.db"
 VALID_DISCORD_EMOJI_NAME_RE = re.compile(r"^[a-zA-Z0-9_]{2,32}$")
 CUSTOM_EMOJI_TAG_RE = re.compile(r"<(a?):([a-zA-Z0-9_]{2,32}):(\d{15,22})>")
+ANIMATED_OPTIMIZED_VERSION = 3
+DISCORD_HOURLY_WINDOW_SEC = 3600.0
 
 
 # ---------------------------------------------------------------------------
@@ -68,6 +70,9 @@ class BotConfig:
     sync_interval_sec: int = 60
     max_adds_per_sync: int = 20
     auto_sync_enabled: bool = True
+    auto_refresh_animated: bool = True
+    max_refreshes_per_sync: int = 5
+    hourly_create_limit: int = 42
     dry_run: bool = False
     protected_names: list[str] = dataclasses.field(default_factory=list)
     managed_state_path: str = "data/discord_bot_state.json"
@@ -90,6 +95,9 @@ class BotConfig:
             sync_interval_sec=max(15, int(raw.get("sync_interval_sec", 60))),
             max_adds_per_sync=max(1, int(raw.get("max_adds_per_sync", 20))),
             auto_sync_enabled=bool(raw.get("auto_sync_enabled", True)),
+            auto_refresh_animated=bool(raw.get("auto_refresh_animated", True)),
+            max_refreshes_per_sync=max(1, min(20, int(raw.get("max_refreshes_per_sync", 5)))),
+            hourly_create_limit=max(5, min(48, int(raw.get("hourly_create_limit", 42)))),
             dry_run=bool(raw.get("dry_run", False)),
             protected_names=[str(x).strip() for x in (raw.get("protected_names") or []) if str(x).strip()],
             managed_state_path=str(raw.get("managed_state_path", "data/discord_bot_state.json")).strip(),
@@ -115,6 +123,7 @@ class ManagedStateStore:
         self.state_path = state_path
         self.managed: dict[str, dict[str, Any]] = {}
         self.manually_deleted: dict[str, dict[str, Any]] = {}
+        self.recent_create_timestamps: list[float] = []
         self.last_sync_at: Optional[str] = None
         self.last_summary: str = "아직 동기화 실행 전"
         self.load()
@@ -130,6 +139,11 @@ class ManagedStateStore:
                 self.manually_deleted = {
                     str(k): dict(v) for k, v in raw["manually_deleted"].items() if isinstance(v, dict)
                 }
+            if isinstance(raw.get("recent_create_timestamps"), list):
+                cutoff = time.time() - DISCORD_HOURLY_WINDOW_SEC
+                self.recent_create_timestamps = [
+                    float(t) for t in raw["recent_create_timestamps"] if isinstance(t, (int, float)) and float(t) >= cutoff
+                ]
             self.last_sync_at = raw.get("last_sync_at")
             self.last_summary = str(raw.get("last_summary") or self.last_summary)
         except Exception as e:
@@ -137,15 +151,44 @@ class ManagedStateStore:
 
     def save(self) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        cutoff = time.time() - DISCORD_HOURLY_WINDOW_SEC
+        self.recent_create_timestamps = [t for t in self.recent_create_timestamps if t >= cutoff]
         payload = {
             "managed": self.managed,
             "manually_deleted": self.manually_deleted,
+            "recent_create_timestamps": self.recent_create_timestamps,
             "last_sync_at": self.last_sync_at,
             "last_summary": self.last_summary,
         }
         tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(self.state_path)
+
+    def record_create_event(self, ts: Optional[float] = None) -> None:
+        now = time.time() if ts is None else float(ts)
+        cutoff = now - DISCORD_HOURLY_WINDOW_SEC
+        self.recent_create_timestamps = [t for t in self.recent_create_timestamps if t >= cutoff]
+        self.recent_create_timestamps.append(now)
+        self.save()
+
+    def remaining_hourly_create_budget(self, hourly_limit: int = 42) -> int:
+        cutoff = time.time() - DISCORD_HOURLY_WINDOW_SEC
+        self.recent_create_timestamps = [t for t in self.recent_create_timestamps if t >= cutoff]
+        return max(0, int(hourly_limit) - len(self.recent_create_timestamps))
+
+    def next_budget_available_in(self, hourly_limit: int = 42) -> int:
+        if self.remaining_hourly_create_budget(hourly_limit) > 0:
+            return 0
+        if not self.recent_create_timestamps:
+            return 0
+        oldest = min(self.recent_create_timestamps)
+        return max(1, int(round((oldest + DISCORD_HOURLY_WINDOW_SEC) - time.time())))
+
+    def mark_optimized(self, discord_emoji_id: int, optimized_v: int = ANIMATED_OPTIMIZED_VERSION) -> None:
+        rec = self.managed.get(str(discord_emoji_id))
+        if rec is not None and int(rec.get("optimized_v") or 0) < int(optimized_v):
+            rec["optimized_v"] = int(optimized_v)
+            self.save()
 
     def reconcile(self, live_emoji_ids: set[int], *, record_manual_deletes: bool = True) -> list[dict[str, Any]]:
         """Drop stale state entries that were manually deleted from Discord and optionally record them."""
@@ -608,15 +651,81 @@ def compute_sync_plan(
         (True, "animated", max_animated),
     ):
         kind_emojis = [e for e in guild_emojis if e.animated == is_anim]
+        known_slug_to_sid: dict[str, str] = {}
+        for it in ranking:
+            if (it.get("t") == "a") != is_anim:
+                continue
+            sid = str(it.get("id") or "")
+            raw_slug = str(it.get("slug") or _discord_emoji_slug(sid, it)).lower()
+            if sid and raw_slug:
+                known_slug_to_sid.setdefault(raw_slug, sid)
+
+        def _match_known_survey_id(ename: str) -> Optional[str]:
+            low = ename.lower()
+            if low in known_slug_to_sid:
+                return known_slug_to_sid[low]
+            m_suf = re.match(r"^(.+)_([2-9]|[1-9]\d+)$", low)
+            if m_suf and m_suf.group(1) in known_slug_to_sid:
+                return known_slug_to_sid[m_suf.group(1)]
+            return None
+
+        # Identify which survey_ids appear 2+ times on the server (e.g. old small + new scaled-up duplicate)
+        survey_occurrences: dict[str, list[GuildEmojiInfo]] = {}
+        for e in kind_emojis:
+            if e.name.lower() in prot:
+                continue
+            rec = managed.get(str(e.id))
+            sid = str(rec.get("survey_id") or "") if rec is not None else (_match_known_survey_id(e.name) or "")
+            if sid:
+                survey_occurrences.setdefault(sid, []).append(e)
+
+        orphan_dup_by_id: dict[int, str] = {}
+        for sid, occs in survey_occurrences.items():
+            if len(occs) <= 1:
+                continue
+            # Keep the single best copy: highest optimized_v first, then tracked over untracked, then newest discord ID
+            occs_sorted = sorted(
+                occs,
+                key=lambda x: (
+                    int((managed.get(str(x.id)) or {}).get("optimized_v") or 0),
+                    1 if str(x.id) in managed else 0,
+                    x.id,
+                ),
+                reverse=True,
+            )
+            for dup in occs_sorted[1:]:
+                if str(dup.id) not in managed:
+                    orphan_dup_by_id[dup.id] = sid
+
         bot_owned: list[GuildEmojiInfo] = []
         manual_protected: list[GuildEmojiInfo] = []
+        orphan_deletes_kind: list[PlannedDelete] = []
         for e in kind_emojis:
             rec = managed.get(str(e.id))
             if rec is not None and e.name.lower() not in prot:
                 bot_owned.append(e)
+            elif e.id in orphan_dup_by_id:
+                orphan_deletes_kind.append(
+                    PlannedDelete(
+                        discord_id=e.id,
+                        name=e.name,
+                        survey_id=orphan_dup_by_id[e.id],
+                        animated=is_anim,
+                        reason="중복 이모지 정리 (구버전 제거)",
+                    )
+                )
             else:
                 manual_protected.append(e)
                 used_names_lower.add(e.name.lower())
+
+        # Prefer highest optimized_v and newest discord_id first so duplicates keep the newly scaled-up emoji
+        bot_owned.sort(
+            key=lambda x: (
+                int((managed.get(str(x.id)) or {}).get("optimized_v") or 0),
+                x.id,
+            ),
+            reverse=True,
+        )
 
         quota = max(0, min(cfg_max, emoji_limit - len(manual_protected)))
         current_managed_sids = {
@@ -645,7 +754,7 @@ def compute_sync_plan(
         target_by_sid = {str(it["id"]): it for it in targets}
 
         kept_sids: set[str] = set()
-        deletes_kind: list[PlannedDelete] = []
+        deletes_kind: list[PlannedDelete] = list(orphan_deletes_kind)
         for e in bot_owned:
             rec = managed[str(e.id)]
             sid = str(rec.get("survey_id") or "")
@@ -656,7 +765,7 @@ def compute_sync_plan(
                 v = votes_by_sid.get(sid, 0)
                 u = usage_map.get(sid, 0)
                 if sid in kept_sids:
-                    reason = "중복 항목 정리"
+                    reason = "중복 항목 정리 (구버전 제거)"
                 elif v < min_votes:
                     reason = f"득표수 {v}표 (최소 {min_votes}표 미만, 사용 {u}회)"
                 else:
@@ -1024,7 +1133,7 @@ def _ask_yes_no_console(prompt_text: str, default: bool = False) -> bool:
         print("  Y 또는 N 을 입력해주세요.")
 
 
-def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: str = "ask") -> int:
+def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: str = "no") -> int:
     try:
         import discord
         from discord import app_commands
@@ -1087,6 +1196,20 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
             self.readd_manually_deleted = False
             self.message_usage_enabled = enable_message_content
             self._startup_checked = False
+            self._anim_metrics_cache: dict[str, dict[str, Any]] = {}
+
+        async def _get_anim_metrics(self, sid: str, item: dict[str, Any]) -> Optional[dict[str, Any]]:
+            cached = self._anim_metrics_cache.get(sid)
+            if cached is not None:
+                return cached
+            m = await asyncio.to_thread(
+                inspect_animated_source_metrics,
+                item,
+                survey_server_url=self.cfg.survey_server_url,
+            )
+            if m is not None:
+                self._anim_metrics_cache[sid] = m
+            return m
 
         async def on_message(self, message: discord.Message) -> None:
             if not self.message_usage_enabled:
@@ -1132,50 +1255,43 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                 print(f"[bot] 슬래시 명령어 등록 경고: {e}")
 
         async def _handle_startup_manual_deletes(self, guild: Optional[discord.Guild]) -> None:
-            """Always prompt Y/N on startup/restart for whether manually deleted emojis should be re-added."""
+            """Reconcile manually deleted emojis on startup (default: do NOT re-add and do NOT prompt)."""
             if guild is not None:
                 try:
                     live_emojis = await guild.fetch_emojis()
-                    self.state.reconcile({e.id for e in live_emojis}, record_manual_deletes=True)
+                    self.state.reconcile(
+                        {e.id for e in live_emojis},
+                        record_manual_deletes=(self.readd_deleted_mode != "yes"),
+                    )
                 except Exception as e:
                     print(f"[bot] 초기 이모지 목록 확인 경고: {e}")
 
             items = list(self.state.manually_deleted.values())
-            print("-" * 68)
-            if items:
-                print(f"  [확인] 디스코드 서버에서 수동 삭제된 이모지 {len(items)}개가 감지되었습니다:")
-                for it in items[:15]:
-                    kind = "GIF" if it.get("animated") else "PNG"
-                    print(f"    • :{it.get('slug')}: ({kind}) — {it.get('dn')} (감지: {it.get('deleted_at', '-')})")
-                if len(items) > 15:
-                    print(f"    ... 외 {len(items) - 15}개")
-                prompt_msg = f"  ▶ 수동 삭제된 이모지 {len(items)}개를 다시 추가할까요? (Y/N, 기본 N): "
-            else:
-                print("  [확인] 현재 감지된 수동 삭제 이모지: 0개")
-                prompt_msg = "  ▶ 수동 삭제된 이모지 자동 재추가 옵션을 켤까요? (Y/N, 기본 N): "
-
             if self.readd_deleted_mode == "yes":
                 readd = True
-                print("  ▶ 실행 옵션(--readd-deleted yes)에 따라 수동 삭제된 이모지를 재추가합니다.")
-            elif self.readd_deleted_mode == "no":
-                readd = False
-                print("  ▶ 실행 옵션(--readd-deleted no)에 따라 수동 삭제된 이모지를 재추가하지 않습니다.")
-            else:
+                print("[bot] 실행 옵션(--readd-deleted yes)에 따라 수동 삭제된 이모지를 재추가합니다.")
+            elif self.readd_deleted_mode == "ask":
+                prompt_msg = (
+                    f"  ▶ 수동 삭제된 이모지 {len(items)}개를 다시 추가할까요? (Y/N, 기본 N): "
+                    if items
+                    else "  ▶ 수동 삭제된 이모지 자동 재추가 옵션을 켤까요? (Y/N, 기본 N): "
+                )
                 readd = await asyncio.to_thread(_ask_yes_no_console, prompt_msg, False)
+            else:
+                readd = False
 
             self.readd_manually_deleted = bool(readd)
             if readd:
                 cleared = self.state.clear_manually_deleted()
-                if cleared:
-                    print(f"  [적용: Y] 수동 삭제된 이모지 {cleared}개를 재추가 대상에 포함했습니다. (수동 삭제 시 재추가 ON)")
-                else:
-                    print("  [적용: Y] 수동 삭제된 이모지 자동 재추가 ON으로 시작합니다.")
+                print(f"[bot] 수동 삭제 재추가 ON (제외 목록 {cleared}개 해제)")
             else:
                 if items:
-                    print(f"  [적용: N] 수동 삭제된 이모지 {len(items)}개는 재추가하지 않고 제외 상태를 유지합니다.")
+                    print(
+                        f"[bot] 수동 삭제된 이모지 {len(items)}개는 자동 재추가하지 않습니다. "
+                        "(복구하려면 디스코드에서 /emoji-readd-deleted 명령어를 사용하세요)"
+                    )
                 else:
-                    print("  [적용: N] 앞으로 수동 삭제되는 이모지는 자동으로 재추가하지 않습니다.")
-            print("-" * 68)
+                    print("[bot] 수동 삭제 자동 재추가: OFF (필요 시 /emoji-readd-deleted 명령어로 복구 가능)")
 
         async def on_ready(self) -> None:
             print("=" * 68)
@@ -1202,7 +1318,15 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
             usage_mode = "채팅 + 반응 실시간 집계 중" if self.message_usage_enabled else "반응 실시간 집계 중 (Message Content Intent 비활성)"
             print(f"  ▶ 사용 통계 DB    : {self.usage.db_path} ({usage_mode})")
             print(f"  ▶ 동기화 기준     : 최소 {self.cfg.min_votes}표 이상 · 상위 정적 {self.cfg.max_static} / 동적 {self.cfg.max_animated}")
-            print(f"  ▶ 자동 동기화     : {'ON' if self.cfg.auto_sync_enabled else 'OFF'} ({self.cfg.sync_interval_sec}초 주기, 1회 최대 추가 {self.cfg.max_adds_per_sync}개)")
+            print(
+                f"  ▶ 자동 동기화     : {'ON' if self.cfg.auto_sync_enabled else 'OFF'} "
+                f"({self.cfg.sync_interval_sec}초 주기, 1회 최대 추가 {self.cfg.max_adds_per_sync}개, "
+                f"시간당 업로드 한도 {self.cfg.hourly_create_limit}개)"
+            )
+            print(
+                f"  ▶ 자동 크기최적화 : {'ON' if self.cfg.auto_refresh_animated else 'OFF'} "
+                f"(동적 v{ANIMATED_OPTIMIZED_VERSION}, 1회 최대 {self.cfg.max_refreshes_per_sync}개 자동 교체)"
+            )
             if self.cfg.dry_run:
                 print("  ▶ 모드            : DRY-RUN (실제 서버 이모지를 수정하지 않음)")
             print("=" * 68)
@@ -1308,6 +1432,19 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                 )
 
                 if dry_run:
+                    pending_refresh_cnt = 0
+                    if self.cfg.auto_refresh_animated:
+                        item_by_sid_dry = {str(it["id"]): it for it in ranking}
+                        for e in live_emojis:
+                            if not e.animated:
+                                continue
+                            rec = self.state.managed.get(str(e.id))
+                            if not rec or int(rec.get("optimized_v") or 0) >= ANIMATED_OPTIMIZED_VERSION:
+                                continue
+                            sid = str(rec.get("survey_id") or "")
+                            it = item_by_sid_dry.get(sid)
+                            if it and not bool(it.get("custom")):
+                                pending_refresh_cnt += 1
                     return {
                         "ok": True,
                         "dry_run": True,
@@ -1315,17 +1452,22 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         "plan": plan,
                         "deleted": [],
                         "added": [],
+                        "refreshed": [],
+                        "pending_refreshes": pending_refresh_cnt,
                         "deferred_adds": 0,
                         "errors": [],
                     }
 
                 deleted_log: list[str] = []
                 added_log: list[str] = []
+                refreshed_log: list[str] = []
                 errors: list[str] = []
 
-                # 1. Decide this tick's add batch FIRST, and only delete rank-dropped emojis as slots are actually needed
+                # 1. Decide this tick's add batch FIRST, respecting Discord's 50/hr creation rate limit
                 add_cap = max_adds_override if max_adds_override is not None else self.cfg.max_adds_per_sync
-                batch_adds = plan.to_add[:add_cap]
+                remaining_budget = self.state.remaining_hourly_create_budget(self.cfg.hourly_create_limit)
+                effective_add_cap = min(add_cap, remaining_budget)
+                batch_adds = plan.to_add[:effective_add_cap]
                 deferred_adds = max(0, len(plan.to_add) - len(batch_adds))
 
                 need_del_s = max(
@@ -1352,6 +1494,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                             batch_deletes.append(d)
                             rank_del_s += 1
 
+                deleted_discord_ids: set[int] = set()
                 for d in batch_deletes:
                     em = emoji_by_id.get(d.discord_id)
                     if em is None:
@@ -1360,6 +1503,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                     try:
                         await em.delete(reason=f"ER Survey Auto-Sync: {d.reason}")
                         self.state.record_removed(d.discord_id)
+                        deleted_discord_ids.add(d.discord_id)
                         kind = "동적" if d.animated else "정적"
                         deleted_log.append(f"`:{d.name}:` ({kind}, {d.reason})")
                         print(f"[sync] DELETE :{d.name}: ({kind}) — {d.reason}")
@@ -1373,7 +1517,8 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         errors.append(f"삭제 실패 :{d.name}: ({e})")
                         print(f"[sync] DELETE 실패 :{d.name}: {e}")
 
-                # 2. Add top-ranked missing emojis (highest votes first, capped per tick for rate-limit safety)
+                # 2. Add top-ranked missing emojis (highest votes first, capped by hourly rate-limit budget)
+                rate_limited = False
                 for a in batch_adds:
                     try:
                         img_bytes = await asyncio.to_thread(
@@ -1392,7 +1537,9 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                             slug=created.name,
                             dn=a.dn,
                             animated=created.animated,
+                            optimized_v=ANIMATED_OPTIMIZED_VERSION,
                         )
+                        self.state.record_create_event()
                         kind = "동적" if a.animated else "정적"
                         added_log.append(f"{created} `:{created.name}:` ({kind}, {a.votes}표)")
                         print(f"[sync] ADD :{created.name}: ({kind}, {a.votes}표, {len(img_bytes)/1024:.1f}KB)")
@@ -1403,6 +1550,11 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         print(f"[sync] {msg}")
                         break
                     except discord.HTTPException as e:
+                        if e.status == 429:
+                            rate_limited = True
+                            errors.append("디스코드 시간당 업로드 제한(429) — 다음 주기에 자동 재개합니다.")
+                            print(f"[sync] ADD 429 레이트 리밋 도달 — 이번 주기 추가 중단")
+                            break
                         if e.code == 30008:
                             errors.append(f"슬롯 초과(:{a.slug}:) — 다음 주기에 재정리합니다.")
                         else:
@@ -1412,22 +1564,118 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         errors.append(f"추가 실패 :{a.slug}: ({e})")
                         print(f"[sync] ADD 실패 :{a.slug}: {e}")
 
+                # 3. Auto-refresh existing bot-managed animated emojis (v < 3) within remaining hourly budget
+                pending_refreshes = 0
+                if self.cfg.auto_refresh_animated and not rate_limited and deferred_adds == 0:
+                    refresh_budget = min(
+                        self.cfg.max_refreshes_per_sync,
+                        self.state.remaining_hourly_create_budget(self.cfg.hourly_create_limit),
+                    )
+                    if refresh_budget > 0:
+                        item_by_sid = {str(it["id"]): it for it in ranking}
+                        refresh_candidates: list[tuple[float, int, Any, str, dict[str, Any], str]] = []
+                        for e in live_emojis:
+                            if not e.animated or e.id in deleted_discord_ids:
+                                continue
+                            rec = self.state.managed.get(str(e.id))
+                            if not rec or int(rec.get("optimized_v") or 0) >= ANIMATED_OPTIMIZED_VERSION:
+                                continue
+                            sid = str(rec.get("survey_id") or "")
+                            item = item_by_sid.get(sid)
+                            if not item or bool(item.get("custom")):
+                                self.state.mark_optimized(e.id, ANIMATED_OPTIMIZED_VERSION)
+                                continue
+                            metrics = await self._get_anim_metrics(sid, item)
+                            if not metrics:
+                                continue
+                            fill_r = float(metrics["fill_ratio"])
+                            n_fr = int(metrics["n_frames"])
+                            w, h = int(metrics["w"]), int(metrics["h"])
+                            reasons: list[str] = []
+                            if fill_r < 0.90:
+                                reasons.append(f"본체 작음({fill_r * 100:.0f}%)")
+                            if w < DISCORD_EMOJI_SIZE or h < DISCORD_EMOJI_SIZE:
+                                reasons.append(f"저해상도({w}x{h})")
+                            if n_fr >= 50:
+                                reasons.append(f"고프레임({n_fr}f)")
+                            if not reasons:
+                                # Already full-sized & optimal — mark as v3 without re-uploading
+                                self.state.mark_optimized(e.id, ANIMATED_OPTIMIZED_VERSION)
+                                continue
+                            votes = int(item.get("votes", 0))
+                            refresh_candidates.append((fill_r, -votes, e, sid, item, ", ".join(reasons)))
+
+                        refresh_candidates.sort(key=lambda t: (t[0], t[1], t[2].name))
+                        refresh_batch = refresh_candidates[:refresh_budget]
+                        pending_refreshes = max(0, len(refresh_candidates) - len(refresh_batch))
+
+                        for _, _, e, sid, item, reason in refresh_batch:
+                            try:
+                                # Encode BEFORE deleting so an encoding error never loses the existing emoji
+                                img_bytes = await asyncio.to_thread(
+                                    load_discord_emoji_bytes,
+                                    item,
+                                    survey_server_url=self.cfg.survey_server_url,
+                                )
+                                orig_name = e.name
+                                dn = str(item.get("dn") or item.get("n") or orig_name)
+                                await e.delete(reason=f"ER Auto-Refresh: 크기 최적화 ({reason})")
+                                self.state.record_removed(e.id)
+                                await asyncio.sleep(0.6)
+                                created = await guild.create_custom_emoji(
+                                    name=orig_name,
+                                    image=img_bytes,
+                                    reason=f"ER Auto-Refresh: 128px v{ANIMATED_OPTIMIZED_VERSION} ({len(img_bytes)/1024:.1f}KB)",
+                                )
+                                self.state.record_added(
+                                    created.id,
+                                    survey_id=sid,
+                                    slug=created.name,
+                                    dn=dn,
+                                    animated=True,
+                                    optimized_v=ANIMATED_OPTIMIZED_VERSION,
+                                )
+                                self.state.record_create_event()
+                                refreshed_log.append(f"{created} `:{created.name}:` ({reason}, {len(img_bytes)/1024:.1f}KB)")
+                                print(
+                                    f"[sync] REFRESH :{created.name}: ({reason}, {len(img_bytes)/1024:.1f}KB)"
+                                )
+                                await asyncio.sleep(1.5)
+                            except discord.HTTPException as ex:
+                                if ex.status == 429:
+                                    errors.append("자동 리프레쉬 중 레이트 리밋(429) — 다음 주기에 자동 재개합니다.")
+                                    print("[sync] REFRESH 429 레이트 리밋 도달 — 다음 주기 재개")
+                                    break
+                                errors.append(f"리프레쉬 실패 :{e.name}: (HTTP {ex.status})")
+                                print(f"[sync] REFRESH HTTP 오류 :{e.name}: {ex}")
+                            except Exception as ex:
+                                errors.append(f"리프레쉬 실패 :{e.name}: ({ex})")
+                                print(f"[sync] REFRESH 실패 :{e.name}: {ex}")
+
                 now_str = time.strftime("%Y-%m-%d %H:%M:%S")
                 self.state.last_sync_at = now_str
                 self.state.last_summary = (
                     f"추가 {len(added_log)} / 삭제 {len(deleted_log)}"
+                    + (f" / 최적화 {len(refreshed_log)}" if refreshed_log else "")
                     + (f" / 대기 {deferred_adds}" if deferred_adds else "")
                     + (f" / 오류 {len(errors)}" if errors else "")
                 )
                 self.state.save()
 
-                if added_log or deleted_log:
+                if added_log or deleted_log or refreshed_log:
                     lines: list[str] = []
                     if added_log:
                         lines.append(f"**➕ 추가됨 ({len(added_log)}개)**")
                         lines.extend(added_log[:20])
                         if len(added_log) > 20:
                             lines.append(f"... 외 {len(added_log) - 20}개")
+                    if refreshed_log:
+                        if lines:
+                            lines.append("")
+                        lines.append(f"**✨ 자동 크기 최적화 교체 ({len(refreshed_log)}개)**")
+                        lines.extend(refreshed_log[:20])
+                        if len(refreshed_log) > 20:
+                            lines.append(f"... 외 {len(refreshed_log) - 20}개")
                     if deleted_log:
                         if lines:
                             lines.append("")
@@ -1436,7 +1684,9 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         if len(deleted_log) > 20:
                             lines.append(f"... 외 {len(deleted_log) - 20}개")
                     if deferred_adds > 0:
-                        lines.append(f"\n⏳ 레이트 리밋 보호를 위해 남은 **{deferred_adds}개**는 다음 동기화 주기에 자동 추가됩니다.")
+                        lines.append(f"\n⏳ 레이트 리밋 보호를 위해 남은 추가 **{deferred_adds}개**는 다음 동기화 주기에 자동 추가됩니다.")
+                    if pending_refreshes > 0:
+                        lines.append(f"\n🔄 남은 동적 이모지 크기 최적화 **{pending_refreshes}개**는 시간당 한도에 맞춰 자동 교체됩니다.")
                     await self._send_log_embed(
                         guild,
                         f"설문 이모지 자동 동기화 완료 ({triggered_by})",
@@ -1451,6 +1701,8 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                     "plan": plan,
                     "deleted": deleted_log,
                     "added": added_log,
+                    "refreshed": refreshed_log,
+                    "pending_refreshes": pending_refreshes,
                     "deferred_adds": deferred_adds,
                     "errors": errors,
                 }
@@ -1477,12 +1729,18 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
             return
         p: SyncPlan = res["plan"]
         emb = discord.Embed(title="설문 이모지 자동 동기화 현황", color=0x38BDF8)
+        rem_budget = bot.state.remaining_hourly_create_budget(bot.cfg.hourly_create_limit)
+        next_sec = bot.state.next_budget_available_in(bot.cfg.hourly_create_limit)
+        budget_txt = f"**{rem_budget}/{bot.cfg.hourly_create_limit}**" + (
+            f" (약 {max(1, next_sec // 60)}분 후 회복)" if rem_budget == 0 and next_sec > 0 else ""
+        )
         emb.add_field(
             name="동작 설정",
             value=(
                 f"자동 동기화: **{'ON' if bot.cfg.auto_sync_enabled else 'OFF'}** ({bot.cfg.sync_interval_sec}초 주기)\n"
-                f"최소 득표수: **{bot.cfg.min_votes}표 이상**\n"
-                f"데이터 소스: `{res['source']}`"
+                f"자동 크기 최적화: **{'ON' if bot.cfg.auto_refresh_animated else 'OFF'}** (1회 최대 {bot.cfg.max_refreshes_per_sync}개)\n"
+                f"시간당 업로드 여유: {budget_txt}\n"
+                f"최소 득표수: **{bot.cfg.min_votes}표 이상** · 데이터 소스: `{res['source']}`"
             ),
             inline=False,
         )
@@ -1507,8 +1765,9 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
         emb.add_field(
             name="대기 중인 변경사항",
             value=(
-                f"추가 예정: **{len(p.to_add)}개** · 삭제 예정: **{len(p.to_delete)}개**\n"
-                f"수동 삭제 제외됨: **{p.excluded_manual_deletes}개**"
+                f"추가 예정: **{len(p.to_add)}개** · 삭제(중복 포함) 예정: **{len(p.to_delete)}개**\n"
+                f"동적 크기 최적화 대기: **{res.get('pending_refreshes', 0)}개**\n"
+                f"수동 삭제 제외됨: **{p.excluded_manual_deletes}개** (`/emoji-readd-deleted`로 복구)"
             ),
             inline=False,
         )
@@ -1993,8 +2252,9 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         slug=created.name,
                         dn=dn,
                         animated=True,
-                        optimized_v=3,
+                        optimized_v=ANIMATED_OPTIMIZED_VERSION,
                     )
+                    bot.state.record_create_event()
                     refreshed.append(f"`:{created.name}:` ({len(img_bytes) / 1024:.1f}KB)")
                     await asyncio.sleep(1.1)
                 except discord.HTTPException as ex:
@@ -2020,6 +2280,67 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                     "- 디스코드 1시간 50개 생성 제한을 피하기 위해 남은 항목은 잠시 후 `/emoji-refresh-animated`를 다시 실행해 주세요."
                 )
             await interaction.followup.send("\n".join(summary_lines), ephemeral=True)
+
+    @bot.tree.command(
+        name="emoji-readd-deleted",
+        description="[관리자 전용] 서버에서 수동 삭제되어 제외된 설문 이모지를 다시 추가합니다",
+    )
+    @app_commands.describe(
+        dry_run="True면 실제 복구 없이 현재 수동 삭제 제외 목록만 확인합니다",
+    )
+    @app_commands.default_permissions(manage_emojis_and_stickers=True)
+    async def cmd_readd_deleted(
+        interaction: discord.Interaction,
+        dry_run: bool = False,
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild or await bot._get_target_guild()
+        if guild is not None:
+            try:
+                live_emojis = await guild.fetch_emojis()
+                bot.state.reconcile({e.id for e in live_emojis}, record_manual_deletes=True)
+            except Exception:
+                pass
+
+        items = list(bot.state.manually_deleted.values())
+        if not items:
+            await interaction.followup.send(
+                "현재 수동 삭제되어 제외된 이모지가 없습니다.", ephemeral=True
+            )
+            return
+
+        if dry_run:
+            lines = [f"🔍 **수동 삭제 제외 목록 ({len(items)}개)**"]
+            for it in items[:25]:
+                kind = "동적" if it.get("animated") else "정적"
+                lines.append(f"- `:{it.get('slug')}:` ({kind}) — {it.get('dn')} *(감지: {it.get('deleted_at', '-')})*")
+            if len(items) > 25:
+                lines.append(f"... 외 {len(items) - 25}개")
+            lines.append("\n복구하려면 `/emoji-readd-deleted dry_run:False`를 실행해 주세요.")
+            await interaction.followup.send("\n".join(lines)[:1950], ephemeral=True)
+            return
+
+        cleared = bot.state.clear_manually_deleted()
+        res = await bot.execute_sync(
+            dry_run=False,
+            triggered_by=f"수동 삭제 복구 ({interaction.user.display_name})",
+        )
+        if not res.get("ok"):
+            await interaction.followup.send(
+                f"제외 목록 {cleared}개는 해제되었으나 동기화 중 오류가 발생했습니다: {res.get('message')}",
+                ephemeral=True,
+            )
+            return
+
+        added = res.get("added", [])
+        deferred = res.get("deferred_adds", 0)
+        lines = [
+            f"♻️ **수동 삭제 이모지 복구 시작** (제외 해제: **{cleared}개**)",
+            f"- 즉시 재추가됨: **{len(added)}개** (128×128 최적화 적용)",
+        ]
+        if deferred > 0:
+            lines.append(f"- ⏳ 남은 **{deferred}개**는 디스코드 시간당 한도에 맞춰 자동 동기화 주기에 순차 재추가됩니다.")
+        await interaction.followup.send("\n".join(lines)[:1950], ephemeral=True)
 
     try:
         bot.run(cfg.bot_token)
@@ -2054,9 +2375,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying Discord emojis")
     parser.add_argument(
         "--readd-deleted",
-        choices=("ask", "yes", "no"),
-        default="ask",
-        help="On startup, whether to re-add emojis manually deleted from Discord (default: ask Y/N)",
+        choices=("no", "ask", "yes"),
+        default="no",
+        help="On startup, whether to re-add emojis manually deleted from Discord (default: no; use /emoji-readd-deleted in Discord)",
     )
     args = parser.parse_args(argv)
     return _run_bot(Path(args.config), cli_dry_run=args.dry_run, readd_deleted_mode=args.readd_deleted)
