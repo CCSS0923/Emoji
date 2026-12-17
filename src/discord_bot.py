@@ -189,12 +189,14 @@ class ManagedStateStore:
         slug: str,
         dn: str,
         animated: bool,
+        optimized_v: int = 2,
     ) -> None:
         self.managed[str(discord_emoji_id)] = {
             "survey_id": survey_id,
             "slug": slug,
             "dn": dn,
             "animated": bool(animated),
+            "optimized_v": int(optimized_v),
             "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
         self.manually_deleted.pop(survey_id, None)
@@ -1909,6 +1911,8 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                 rec = managed.get(str(e.id))
                 if not rec:
                     continue
+                if only_small and int(rec.get("optimized_v") or 0) >= 2:
+                    continue
                 sid = str(rec.get("survey_id") or "")
                 item = item_by_sid.get(sid)
                 if not item or bool(item.get("custom")):
@@ -1972,19 +1976,20 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                     orig_name = e.name
                     dn = str(item.get("dn") or item.get("n") or orig_name)
                     await e.delete(reason=f"ER Emoji Bot: 동적 이모지 크기 최적화 교체 ({reason})")
-                    bot.state.remove_managed(e.id)
+                    bot.state.record_removed(e.id)
                     await asyncio.sleep(0.5)
                     created = await guild.create_custom_emoji(
                         name=orig_name,
                         image=img_bytes,
                         reason=f"ER Emoji Bot: 동적 이모지 128px 최적화 ({len(img_bytes) / 1024:.1f}KB)",
                     )
-                    bot.state.record_managed(
+                    bot.state.record_added(
                         created.id,
                         survey_id=sid,
                         slug=created.name,
                         dn=dn,
                         animated=True,
+                        optimized_v=2,
                     )
                     refreshed.append(f"`:{created.name}:` ({len(img_bytes) / 1024:.1f}KB)")
                     await asyncio.sleep(1.1)
