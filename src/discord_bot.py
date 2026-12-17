@@ -32,6 +32,7 @@ from .survey_server import (
     DEFAULT_DB_PATH,
     DEFAULT_OUTPUT_DIR,
     DEFAULT_SURVEY_DIR,
+    DISCORD_EMOJI_SIZE,
     DISCORD_MAX_BYTES,
     PROJECT_ROOT,
     _compress_gif_for_discord,
@@ -39,6 +40,7 @@ from .survey_server import (
     _discord_emoji_slug,
     _encode_discord_gif,
     _encode_discord_png,
+    _measure_frames_union_bbox,
 )
 
 DEFAULT_BOT_CONFIG_PATH = PROJECT_ROOT / "discord_bot.json"
@@ -107,11 +109,12 @@ class BotConfig:
 
 
 class ManagedStateStore:
-    """Persists the set of Discord emoji IDs created/managed by this bot."""
+    """Persists the set of Discord emoji IDs created/managed by this bot and manually deleted exclusions."""
 
     def __init__(self, state_path: Path) -> None:
         self.state_path = state_path
         self.managed: dict[str, dict[str, Any]] = {}
+        self.manually_deleted: dict[str, dict[str, Any]] = {}
         self.last_sync_at: Optional[str] = None
         self.last_summary: str = "아직 동기화 실행 전"
         self.load()
@@ -123,6 +126,10 @@ class ManagedStateStore:
             raw = json.loads(self.state_path.read_text(encoding="utf-8"))
             if isinstance(raw.get("managed"), dict):
                 self.managed = {str(k): dict(v) for k, v in raw["managed"].items() if isinstance(v, dict)}
+            if isinstance(raw.get("manually_deleted"), dict):
+                self.manually_deleted = {
+                    str(k): dict(v) for k, v in raw["manually_deleted"].items() if isinstance(v, dict)
+                }
             self.last_sync_at = raw.get("last_sync_at")
             self.last_summary = str(raw.get("last_summary") or self.last_summary)
         except Exception as e:
@@ -132,6 +139,7 @@ class ManagedStateStore:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "managed": self.managed,
+            "manually_deleted": self.manually_deleted,
             "last_sync_at": self.last_sync_at,
             "last_summary": self.last_summary,
         }
@@ -139,15 +147,39 @@ class ManagedStateStore:
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         tmp.replace(self.state_path)
 
-    def reconcile(self, live_emoji_ids: set[int]) -> int:
-        """Drop stale state entries that were manually deleted from Discord."""
+    def reconcile(self, live_emoji_ids: set[int], *, record_manual_deletes: bool = True) -> list[dict[str, Any]]:
+        """Drop stale state entries that were manually deleted from Discord and optionally record them."""
         live_strs = {str(eid) for eid in live_emoji_ids}
-        stale = [k for k in self.managed if k not in live_strs]
-        for k in stale:
-            self.managed.pop(k, None)
-        if stale:
+        stale_keys = [k for k in self.managed if k not in live_strs]
+        removed_recs: list[dict[str, Any]] = []
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        for k in stale_keys:
+            rec = self.managed.pop(k, None)
+            if not isinstance(rec, dict):
+                continue
+            removed_recs.append(rec)
+            sid = str(rec.get("survey_id") or "")
+            if record_manual_deletes and sid:
+                self.manually_deleted[sid] = {
+                    "survey_id": sid,
+                    "slug": str(rec.get("slug") or sid),
+                    "dn": str(rec.get("dn") or rec.get("slug") or sid),
+                    "animated": bool(rec.get("animated", False)),
+                    "deleted_at": now_str,
+                }
+        if stale_keys:
             self.save()
-        return len(stale)
+        return removed_recs
+
+    def manually_deleted_ids(self) -> set[str]:
+        return set(self.manually_deleted.keys())
+
+    def clear_manually_deleted(self) -> int:
+        cnt = len(self.manually_deleted)
+        if cnt:
+            self.manually_deleted.clear()
+            self.save()
+        return cnt
 
     def record_added(
         self,
@@ -165,6 +197,7 @@ class ManagedStateStore:
             "animated": bool(animated),
             "added_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         }
+        self.manually_deleted.pop(survey_id, None)
         self.save()
 
     def record_removed(self, discord_emoji_id: int) -> None:
@@ -345,6 +378,21 @@ class EmojiUsageStore:
             for r in rows
         ]
 
+    def get_usage_counts_by_survey_id(self, managed: dict[str, dict[str, Any]]) -> dict[str, int]:
+        """Map SQLite emoji_usage totals to survey_id via managed Discord emoji IDs (for tie-break weighting)."""
+        with self._connect() as conn:
+            rows = conn.execute("SELECT emoji_id, total_uses FROM emoji_usage WHERE total_uses > 0").fetchall()
+        uses_by_eid = {str(r["emoji_id"]): int(r["total_uses"]) for r in rows}
+        out: dict[str, int] = {}
+        for discord_id, rec in managed.items():
+            sid = str(rec.get("survey_id") or "")
+            if not sid:
+                continue
+            u = uses_by_eid.get(str(discord_id), 0)
+            if u > out.get(sid, 0):
+                out[sid] = u
+        return out
+
     def build_export_rows(
         self,
         guild_emojis: list["GuildEmojiInfo"],
@@ -502,6 +550,7 @@ class SyncPlan:
     animated_eligible: int
     static_target: int
     animated_target: int
+    excluded_manual_deletes: int = 0
 
 
 def _sanitize_unique_slug(base_slug: str, used_lower: set[str]) -> str:
@@ -532,9 +581,17 @@ def compute_sync_plan(
     max_static: int = 100,
     max_animated: int = 100,
     protected_names: Optional[set[str]] = None,
+    excluded_survey_ids: Optional[set[str]] = None,
+    usage_counts: Optional[dict[str, int]] = None,
 ) -> SyncPlan:
-    """Compute exact deletes & adds to maintain top-ranked survey emojis while protecting manual emojis."""
+    """Compute exact deletes & adds to maintain top-ranked survey emojis while protecting manual emojis.
+
+    On vote ties, keeps already-installed emojis with higher in-server usage first, and deletes
+    lower-usage emojis first when slots must be freed.
+    """
     prot = {n.lower() for n in (protected_names or set())}
+    excl = set(excluded_survey_ids or set())
+    usage_map = {str(k): int(v) for k, v in (usage_counts or {}).items()}
     votes_by_sid = {str(it["id"]): int(it.get("votes", 0)) for it in ranking}
 
     all_deletes: list[PlannedDelete] = []
@@ -560,14 +617,28 @@ def compute_sync_plan(
                 used_names_lower.add(e.name.lower())
 
         quota = max(0, min(cfg_max, emoji_limit - len(manual_protected)))
+        current_managed_sids = {
+            str(managed[str(e.id)].get("survey_id") or "")
+            for e in bot_owned
+            if str(e.id) in managed
+        }
 
         eligible = [
             it
             for it in ranking
-            if (it.get("t") == "a") == is_anim and int(it.get("votes", 0)) >= min_votes
+            if (it.get("t") == "a") == is_anim
+            and int(it.get("votes", 0)) >= min_votes
+            and str(it.get("id")) not in excl
         ]
-        # Highest votes first; deterministic tie-breaker by ID
-        eligible.sort(key=lambda x: (-int(x.get("votes", 0)), str(x.get("id", ""))))
+        # Highest votes first; on ties keep already-installed emojis with higher server usage first
+        eligible.sort(
+            key=lambda x: (
+                -int(x.get("votes", 0)),
+                0 if str(x.get("id", "")) in current_managed_sids else 1,
+                -usage_map.get(str(x.get("id", "")), 0),
+                str(x.get("id", "")),
+            )
+        )
         targets = eligible[:quota]
         target_by_sid = {str(it["id"]): it for it in targets}
 
@@ -581,12 +652,13 @@ def compute_sync_plan(
                 used_names_lower.add(e.name.lower())
             else:
                 v = votes_by_sid.get(sid, 0)
+                u = usage_map.get(sid, 0)
                 if sid in kept_sids:
                     reason = "중복 항목 정리"
                 elif v < min_votes:
-                    reason = f"득표수 {v}표 (최소 {min_votes}표 미만)"
+                    reason = f"득표수 {v}표 (최소 {min_votes}표 미만, 사용 {u}회)"
                 else:
-                    reason = f"상위 {quota}위 밖 ({v}표)"
+                    reason = f"상위 {quota}위 밖 ({v}표, 사용 {u}회)"
                 deletes_kind.append(
                     PlannedDelete(
                         discord_id=e.id,
@@ -597,8 +669,14 @@ def compute_sync_plan(
                     )
                 )
 
-        # Delete lowest-voted dropped emojis first
-        deletes_kind.sort(key=lambda d: (votes_by_sid.get(d.survey_id, 0), d.name))
+        # Delete lowest-voted first; within same vote count, delete lowest server usage first
+        deletes_kind.sort(
+            key=lambda d: (
+                votes_by_sid.get(d.survey_id, 0),
+                usage_map.get(d.survey_id, 0),
+                d.name,
+            )
+        )
         all_deletes.extend(deletes_kind)
 
         # Add missing target emojis in highest-votes-first order
@@ -643,6 +721,7 @@ def compute_sync_plan(
         animated_eligible=stats["animated"]["eligible"],
         static_target=stats["static"]["target"],
         animated_target=stats["animated"]["target"],
+        excluded_manual_deletes=len(excl),
     )
 
 
@@ -755,21 +834,80 @@ def _fetch_remote_asset_bytes(server_url: str, rel_path: str) -> Optional[bytes]
         return None
 
 
-def _convert_animated_bytes_to_discord_gif(raw: bytes, max_bytes: int = DISCORD_MAX_BYTES) -> bytes:
-    """Convert any animated GIF/WebP image bytes into a Discord-compliant <=250KB GIF."""
+def _convert_animated_bytes_to_discord_gif(
+    raw: bytes,
+    max_bytes: int = DISCORD_MAX_BYTES,
+    trim_transparent: bool = True,
+) -> bytes:
+    """Convert any animated GIF/WebP image bytes into a Discord-compliant 128x128 <=250KB GIF."""
     rgba_frames: list[Image.Image] = []
     durations: list[int] = []
     with Image.open(io.BytesIO(raw)) as im:
         fmt = (im.format or "").upper()
-        if fmt == "GIF" and len(raw) <= max_bytes:
+        w, h = im.size
+        if fmt == "GIF" and not trim_transparent and len(raw) <= max_bytes and w == h >= DISCORD_EMOJI_SIZE:
             return raw
         n = int(getattr(im, "n_frames", 1) or 1)
         for i in range(n):
             im.seek(i)
             rgba_frames.append(im.convert("RGBA"))
             durations.append(max(20, int(im.info.get("duration", 40) or 40)))
-    gif_bytes, _ = _encode_discord_gif(rgba_frames, durations, max_bytes=max_bytes)
+
+    if fmt == "GIF" and len(raw) <= max_bytes and w == h >= DISCORD_EMOJI_SIZE:
+        if not trim_transparent:
+            return raw
+        _, fill_ratio, _ = _measure_frames_union_bbox(rgba_frames)
+        if fill_ratio >= 0.92:
+            return raw
+
+    gif_bytes, _ = _encode_discord_gif(
+        rgba_frames,
+        durations,
+        max_bytes=max_bytes,
+        trim_transparent=trim_transparent,
+    )
     return gif_bytes
+
+
+def inspect_animated_source_metrics(
+    item: dict[str, Any],
+    *,
+    survey_dir: Path = DEFAULT_SURVEY_DIR,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+    survey_server_url: str = "",
+) -> Optional[dict[str, Any]]:
+    """Inspect source animated emoji dimensions, frame count, and alpha fill ratio."""
+    eid = str(item.get("id") or "")
+    if not eid:
+        return None
+    is_custom = bool(item.get("custom"))
+    rel_p = str(item.get("p") or "").lstrip("/")
+    rel_discord = str(item.get("discord_p") or rel_p).lstrip("/")
+
+    raw: Optional[bytes] = None
+    if is_custom and rel_discord:
+        fp = survey_dir / rel_discord
+        raw = fp.read_bytes() if fp.exists() else _fetch_remote_asset_bytes(survey_server_url, rel_discord)
+    if raw is None:
+        orig_gif = output_dir / "animated" / "gif" / f"{eid}.gif"
+        if orig_gif.exists():
+            raw = orig_gif.read_bytes()
+    if raw is None:
+        webp_rel = rel_p or f"assets/animated/{eid}.webp"
+        webp_fp = survey_dir / webp_rel
+        raw = webp_fp.read_bytes() if webp_fp.exists() else _fetch_remote_asset_bytes(survey_server_url, webp_rel)
+    if not raw:
+        return None
+
+    rgba_frames: list[Image.Image] = []
+    with Image.open(io.BytesIO(raw)) as im:
+        w, h = im.size
+        n = int(getattr(im, "n_frames", 1) or 1)
+        for i in range(n):
+            im.seek(i)
+            rgba_frames.append(im.convert("RGBA"))
+    _, fill_ratio, _ = _measure_frames_union_bbox(rgba_frames)
+    return {"w": w, "h": h, "n_frames": n, "fill_ratio": fill_ratio}
 
 
 def _convert_static_bytes_to_discord_png(raw: bytes, max_bytes: int = DISCORD_MAX_BYTES) -> bytes:
@@ -805,28 +943,34 @@ def load_discord_emoji_bytes(
     rel_discord = str(item.get("discord_p") or rel_p).lstrip("/")
 
     if is_anim:
-        # 1. Custom animated GIF
+        # 1. Custom animated GIF (preserve user's explicit square crop-editor framing)
         if is_custom and rel_discord:
             fp = survey_dir / rel_discord
             if fp.exists():
-                return _compress_gif_for_discord(fp, max_bytes=DISCORD_MAX_BYTES)
+                return _compress_gif_for_discord(fp, max_bytes=DISCORD_MAX_BYTES, trim_transparent=False)
             remote = _fetch_remote_asset_bytes(survey_server_url, rel_discord)
             if remote:
-                return _convert_animated_bytes_to_discord_gif(remote, max_bytes=DISCORD_MAX_BYTES)
+                return _convert_animated_bytes_to_discord_gif(
+                    remote, max_bytes=DISCORD_MAX_BYTES, trim_transparent=False
+                )
 
         # 2. High-quality original extracted GIF from output/ (Desktop)
         orig_gif = output_dir / "animated" / "gif" / f"{eid}.gif"
         if orig_gif.exists():
-            return _compress_gif_for_discord(orig_gif, max_bytes=DISCORD_MAX_BYTES)
+            return _compress_gif_for_discord(orig_gif, max_bytes=DISCORD_MAX_BYTES, trim_transparent=True)
 
         # 3. Animated WebP from survey/assets/animated/ (Laptop or remote) -> encode to Discord GIF
         webp_rel = rel_p or f"assets/animated/{eid}.webp"
         webp_fp = survey_dir / webp_rel
         if webp_fp.exists():
-            return _convert_animated_bytes_to_discord_gif(webp_fp.read_bytes(), max_bytes=DISCORD_MAX_BYTES)
+            return _convert_animated_bytes_to_discord_gif(
+                webp_fp.read_bytes(), max_bytes=DISCORD_MAX_BYTES, trim_transparent=True
+            )
         remote = _fetch_remote_asset_bytes(survey_server_url, webp_rel)
         if remote:
-            return _convert_animated_bytes_to_discord_gif(remote, max_bytes=DISCORD_MAX_BYTES)
+            return _convert_animated_bytes_to_discord_gif(
+                remote, max_bytes=DISCORD_MAX_BYTES, trim_transparent=True
+            )
 
         raise FileNotFoundError(f"동적 이모지 이미지 파일을 찾을 수 없습니다: {eid}")
 
@@ -860,7 +1004,25 @@ def load_discord_emoji_bytes(
 # ---------------------------------------------------------------------------
 
 
-def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
+def _ask_yes_no_console(prompt_text: str, default: bool = False) -> bool:
+    """Prompt the operator in console for a Y/N choice (safe fallback to default if non-interactive)."""
+    if not sys.stdin or not sys.stdin.isatty():
+        return default
+    while True:
+        try:
+            ans = input(prompt_text).strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            return default
+        if not ans:
+            return default
+        if ans in ("y", "yes", "ㅇ", "예", "네"):
+            return True
+        if ans in ("n", "no", "ㄴ", "아니오", "아니요"):
+            return False
+        print("  Y 또는 N 을 입력해주세요.")
+
+
+def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: str = "ask") -> int:
     try:
         import discord
         from discord import app_commands
@@ -869,6 +1031,11 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
         print("[error] discord.py가 설치되어 있지 않습니다.")
         print('        실행: ".venv\\Scripts\\python.exe" -m pip install "discord.py>=2.4.0"')
         return 1
+
+    # Expose discord & app_commands in module globals so `from __future__ import annotations`
+    # resolves parameter annotations like `app_commands.Range[int, 1, 500]` cleanly.
+    globals()["discord"] = discord
+    globals()["app_commands"] = app_commands
 
     if not config_path.exists():
         example = PROJECT_ROOT / "discord_bot.example.json"
@@ -899,15 +1066,14 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
     state = ManagedStateStore(cfg.resolve_path(cfg.managed_state_path))
     usage = EmojiUsageStore(cfg.resolve_path(cfg.usage_db_path))
 
-    intents = discord.Intents.default()
-    intents.guilds = True
-    intents.emojis_and_stickers = True
-    intents.guild_messages = True
-    intents.guild_reactions = True
-    intents.message_content = True
-
     class EmojiSyncBot(discord.Client):
-        def __init__(self) -> None:
+        def __init__(self, *, enable_message_content: bool = True) -> None:
+            intents = discord.Intents.default()
+            intents.guilds = True
+            intents.emojis_and_stickers = True
+            intents.guild_messages = True
+            intents.guild_reactions = True
+            intents.message_content = enable_message_content
             super().__init__(intents=intents)
             self.tree = app_commands.CommandTree(self)
             self.sync_lock = asyncio.Lock()
@@ -915,8 +1081,14 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
             self.state = state
             self.usage = usage
             self.config_path = config_path
+            self.readd_deleted_mode = readd_deleted_mode
+            self.readd_manually_deleted = False
+            self.message_usage_enabled = enable_message_content
+            self._startup_checked = False
 
         async def on_message(self, message: discord.Message) -> None:
+            if not self.message_usage_enabled:
+                return
             if message.author.bot or message.guild is None or message.guild.id != self.cfg.guild_id:
                 return
             if not message.content:
@@ -957,6 +1129,52 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
             except Exception as e:
                 print(f"[bot] 슬래시 명령어 등록 경고: {e}")
 
+        async def _handle_startup_manual_deletes(self, guild: Optional[discord.Guild]) -> None:
+            """Always prompt Y/N on startup/restart for whether manually deleted emojis should be re-added."""
+            if guild is not None:
+                try:
+                    live_emojis = await guild.fetch_emojis()
+                    self.state.reconcile({e.id for e in live_emojis}, record_manual_deletes=True)
+                except Exception as e:
+                    print(f"[bot] 초기 이모지 목록 확인 경고: {e}")
+
+            items = list(self.state.manually_deleted.values())
+            print("-" * 68)
+            if items:
+                print(f"  [확인] 디스코드 서버에서 수동 삭제된 이모지 {len(items)}개가 감지되었습니다:")
+                for it in items[:15]:
+                    kind = "GIF" if it.get("animated") else "PNG"
+                    print(f"    • :{it.get('slug')}: ({kind}) — {it.get('dn')} (감지: {it.get('deleted_at', '-')})")
+                if len(items) > 15:
+                    print(f"    ... 외 {len(items) - 15}개")
+                prompt_msg = f"  ▶ 수동 삭제된 이모지 {len(items)}개를 다시 추가할까요? (Y/N, 기본 N): "
+            else:
+                print("  [확인] 현재 감지된 수동 삭제 이모지: 0개")
+                prompt_msg = "  ▶ 수동 삭제된 이모지 자동 재추가 옵션을 켤까요? (Y/N, 기본 N): "
+
+            if self.readd_deleted_mode == "yes":
+                readd = True
+                print("  ▶ 실행 옵션(--readd-deleted yes)에 따라 수동 삭제된 이모지를 재추가합니다.")
+            elif self.readd_deleted_mode == "no":
+                readd = False
+                print("  ▶ 실행 옵션(--readd-deleted no)에 따라 수동 삭제된 이모지를 재추가하지 않습니다.")
+            else:
+                readd = await asyncio.to_thread(_ask_yes_no_console, prompt_msg, False)
+
+            self.readd_manually_deleted = bool(readd)
+            if readd:
+                cleared = self.state.clear_manually_deleted()
+                if cleared:
+                    print(f"  [적용: Y] 수동 삭제된 이모지 {cleared}개를 재추가 대상에 포함했습니다. (수동 삭제 시 재추가 ON)")
+                else:
+                    print("  [적용: Y] 수동 삭제된 이모지 자동 재추가 ON으로 시작합니다.")
+            else:
+                if items:
+                    print(f"  [적용: N] 수동 삭제된 이모지 {len(items)}개는 재추가하지 않고 제외 상태를 유지합니다.")
+                else:
+                    print("  [적용: N] 앞으로 수동 삭제되는 이모지는 자동으로 재추가하지 않습니다.")
+            print("-" * 68)
+
         async def on_ready(self) -> None:
             print("=" * 68)
             print(f"  디스코드 이모지 자동 동기화 봇 로그인 완료: {self.user} (ID: {self.user.id})")
@@ -979,12 +1197,18 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                     if lch is not None:
                         print(f"  ▶ 로그 채널       : #{getattr(lch, 'name', lch.id)} (ID: {lch.id})")
             print(f"  ▶ 설문 데이터     : {self.cfg.survey_server_url} (폴백: {self.cfg.db_path})")
-            print(f"  ▶ 사용 통계 DB    : {self.usage.db_path} (채팅 + 반응 실시간 집계 중)")
+            usage_mode = "채팅 + 반응 실시간 집계 중" if self.message_usage_enabled else "반응 실시간 집계 중 (Message Content Intent 비활성)"
+            print(f"  ▶ 사용 통계 DB    : {self.usage.db_path} ({usage_mode})")
             print(f"  ▶ 동기화 기준     : 최소 {self.cfg.min_votes}표 이상 · 상위 정적 {self.cfg.max_static} / 동적 {self.cfg.max_animated}")
             print(f"  ▶ 자동 동기화     : {'ON' if self.cfg.auto_sync_enabled else 'OFF'} ({self.cfg.sync_interval_sec}초 주기, 1회 최대 추가 {self.cfg.max_adds_per_sync}개)")
             if self.cfg.dry_run:
                 print("  ▶ 모드            : DRY-RUN (실제 서버 이모지를 수정하지 않음)")
             print("=" * 68)
+
+            if not self._startup_checked:
+                self._startup_checked = True
+                target_guild = guild or await self._get_target_guild()
+                await self._handle_startup_manual_deletes(target_guild)
 
             if not self.auto_sync_loop.is_running():
                 self.auto_sync_loop.change_interval(seconds=self.cfg.sync_interval_sec)
@@ -1045,9 +1269,17 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                 except Exception as e:
                     return {"ok": False, "message": f"서버 이모지 목록 조회 실패: {e}"}
 
-                pruned = self.state.reconcile({e.id for e in live_emojis})
+                pruned = self.state.reconcile(
+                    {e.id for e in live_emojis},
+                    record_manual_deletes=not self.readd_manually_deleted,
+                )
                 if pruned:
-                    print(f"[sync] 수동 삭제된 봇 이모지 상태 {pruned}건 정리됨")
+                    names_preview = ", ".join(f":{r.get('slug') or r.get('survey_id')}:" for r in pruned[:5])
+                    more = f" 외 {len(pruned) - 5}건" if len(pruned) > 5 else ""
+                    if self.readd_manually_deleted:
+                        print(f"[sync] 수동 삭제된 이모지 {len(pruned)}건 감지 → 재추가 ON 옵션으로 재등록 예정 ({names_preview}{more})")
+                    else:
+                        print(f"[sync] 수동 삭제된 이모지 {len(pruned)}건 감지 → 자동 재추가 제외 등록 ({names_preview}{more})")
 
                 try:
                     ranking, source_desc = await asyncio.to_thread(fetch_live_ranking, self.cfg)
@@ -1056,6 +1288,9 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
 
                 guild_infos = [GuildEmojiInfo(id=e.id, name=e.name, animated=e.animated) for e in live_emojis]
                 emoji_by_id = {e.id: e for e in live_emojis}
+                usage_counts = await asyncio.to_thread(
+                    self.usage.get_usage_counts_by_survey_id, self.state.managed
+                )
 
                 plan = compute_sync_plan(
                     ranking=ranking,
@@ -1066,6 +1301,8 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                     max_static=self.cfg.max_static,
                     max_animated=self.cfg.max_animated,
                     protected_names=set(self.cfg.protected_names),
+                    excluded_survey_ids=self.state.manually_deleted_ids(),
+                    usage_counts=usage_counts,
                 )
 
                 if dry_run:
@@ -1084,8 +1321,36 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                 added_log: list[str] = []
                 errors: list[str] = []
 
-                # 1. Delete dropped / ineligible bot-managed emojis FIRST to free slots
+                # 1. Decide this tick's add batch FIRST, and only delete rank-dropped emojis as slots are actually needed
+                add_cap = max_adds_override if max_adds_override is not None else self.cfg.max_adds_per_sync
+                batch_adds = plan.to_add[:add_cap]
+                deferred_adds = max(0, len(plan.to_add) - len(batch_adds))
+
+                need_del_s = max(
+                    0,
+                    plan.static_managed + sum(1 for a in batch_adds if not a.animated) - plan.static_quota,
+                )
+                need_del_a = max(
+                    0,
+                    plan.animated_managed + sum(1 for a in batch_adds if a.animated) - plan.animated_quota,
+                )
+                batch_deletes: list[PlannedDelete] = []
+                rank_del_s = 0
+                rank_del_a = 0
                 for d in plan.to_delete:
+                    is_rank_drop = d.reason.startswith("상위 ")
+                    if not is_rank_drop:
+                        batch_deletes.append(d)
+                    elif d.animated:
+                        if rank_del_a < need_del_a:
+                            batch_deletes.append(d)
+                            rank_del_a += 1
+                    else:
+                        if rank_del_s < need_del_s:
+                            batch_deletes.append(d)
+                            rank_del_s += 1
+
+                for d in batch_deletes:
                     em = emoji_by_id.get(d.discord_id)
                     if em is None:
                         self.state.record_removed(d.discord_id)
@@ -1107,10 +1372,6 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
                         print(f"[sync] DELETE 실패 :{d.name}: {e}")
 
                 # 2. Add top-ranked missing emojis (highest votes first, capped per tick for rate-limit safety)
-                add_cap = max_adds_override if max_adds_override is not None else self.cfg.max_adds_per_sync
-                batch_adds = plan.to_add[:add_cap]
-                deferred_adds = max(0, len(plan.to_add) - len(batch_adds))
-
                 for a in batch_adds:
                     try:
                         img_bytes = await asyncio.to_thread(
@@ -1243,17 +1504,31 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
         )
         emb.add_field(
             name="대기 중인 변경사항",
-            value=f"추가 예정: **{len(p.to_add)}개** · 삭제 예정: **{len(p.to_delete)}개**",
+            value=(
+                f"추가 예정: **{len(p.to_add)}개** · 삭제 예정: **{len(p.to_delete)}개**\n"
+                f"수동 삭제 제외됨: **{p.excluded_manual_deletes}개**"
+            ),
             inline=False,
         )
         emb.set_footer(text=f"마지막 동기화: {bot.state.last_sync_at or '없음'} ({bot.state.last_summary})")
         await interaction.followup.send(embed=emb, ephemeral=True)
 
     @bot.tree.command(name="emoji-sync", description="설문 결과를 디스코드 서버 이모지에 즉시 동기화합니다")
-    @app_commands.describe(dry_run="True로 설정하면 실제 추가/삭제 없이 예정 목록만 미리 봅니다")
+    @app_commands.describe(
+        dry_run="True로 설정하면 실제 추가/삭제 없이 예정 목록만 미리 봅니다",
+        readd_deleted="True로 설정하면 수동 삭제 제외 목록을 초기화하고 다시 추가합니다",
+    )
     @app_commands.default_permissions(manage_emojis_and_stickers=True)
-    async def cmd_sync(interaction: discord.Interaction, dry_run: bool = False) -> None:
+    async def cmd_sync(
+        interaction: discord.Interaction,
+        dry_run: bool = False,
+        readd_deleted: bool = False,
+    ) -> None:
         await interaction.response.defer(ephemeral=True)
+        if readd_deleted and not dry_run:
+            cleared = bot.state.clear_manually_deleted()
+            if cleared:
+                print(f"[sync] /emoji-sync readd_deleted=True 로 수동 삭제 제외 {cleared}건 해제됨")
         res = await bot.execute_sync(dry_run=dry_run, triggered_by=f"수동 ({interaction.user.display_name})")
         if not res.get("ok"):
             await interaction.followup.send(f"동기화 실패: {res.get('message')}", ephemeral=True)
@@ -1387,7 +1662,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
     @bot.tree.command(name="emoji-usage", description="서버 이모티콘 사용 통계를 정적/동적/전체별로 조회합니다 (1회 이상 사용된 이모지만 표시)")
     @app_commands.describe(
         emoji_type="조회할 이모티콘 종류 (둘다 / 정적 / 동적)",
-        top_n="상위 몇 위까지 표시할지 (1부터 +1 자연수, 최대 500)",
+        top_n="상위 몇 위까지 표시할지 (비우면 1회+ 사용 전체, 최대치는 1회+ 사용 이모지 수에 따라 자동 변동)",
         private="True로 설정하면 나에게만 보입니다 (기본: 채널 공개)",
     )
     @app_commands.choices(
@@ -1400,7 +1675,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
     async def cmd_usage(
         interaction: discord.Interaction,
         emoji_type: str = "all",
-        top_n: app_commands.Range[int, 1, 500] = 20,
+        top_n: Optional[app_commands.Range[int, 1, None]] = None,
         private: bool = False,
     ) -> None:
         await interaction.response.defer(ephemeral=private)
@@ -1433,7 +1708,8 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
             await interaction.followup.send(embed=emb, ephemeral=private)
             return
 
-        shown = all_used_for_type[: int(top_n)]
+        req_top_n = max_avail if top_n is None else max(1, int(top_n))
+        shown = all_used_for_type[: min(req_top_n, max_avail)]
         lines: list[str] = []
         for idx, r in enumerate(shown, 1):
             live = live_map.get(r["emoji_id"])
@@ -1450,9 +1726,9 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
             )
 
         note = (
-            f"요청: 상위 **{top_n}위** → 실제 표시: **1~{len(shown)}위** (최대 {max_avail}위까지 가능)"
-            if top_n > max_avail
-            else f"표시: **1~{len(shown)}위** / 최대 **{max_avail}위**까지 조회 가능"
+            f"요청: 상위 **{req_top_n}위** → 실제 표시: **1~{len(shown)}위** (현재 1회+ 사용 최대 {max_avail}위)"
+            if req_top_n > max_avail
+            else f"표시: **1~{len(shown)}위** / 현재 최대 **{max_avail}위** (1회+ 사용 기준)"
         )
         header_line = (
             f"{note}\n"
@@ -1485,6 +1761,41 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
 
         for i in range(0, len(embeds), 4):
             await interaction.followup.send(embeds=embeds[i : i + 4], ephemeral=private)
+
+    @cmd_usage.autocomplete("top_n")
+    async def cmd_usage_top_n_autocomplete(
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[int]]:
+        etype = getattr(interaction.namespace, "emoji_type", None) or "all"
+        all_used = await asyncio.to_thread(bot.usage.get_ranking, str(etype), None)
+        max_avail = len(all_used)
+        if max_avail <= 0:
+            return [app_commands.Choice(name="현재 1회+ 사용 이모지 없음 (0개)", value=1)]
+
+        choices: list[app_commands.Choice[int]] = []
+        seen: set[int] = set()
+        typed = (current or "").strip()
+        if typed.isdigit():
+            val = max(1, min(max_avail, int(typed)))
+            label = (
+                f"상위 {val}위 (최대 {max_avail}위 적용)"
+                if int(typed) > max_avail
+                else f"상위 {val}위 (현재 최대 {max_avail}위)"
+            )
+            choices.append(app_commands.Choice(name=label, value=val))
+            seen.add(val)
+
+        if max_avail not in seen:
+            choices.append(app_commands.Choice(name=f"전체 조회 (최대 {max_avail}위)", value=max_avail))
+            seen.add(max_avail)
+
+        for preset in (5, 10, 20, 30, 50, 100):
+            if preset < max_avail and preset not in seen:
+                choices.append(app_commands.Choice(name=f"상위 {preset}위 (최대 {max_avail}위 중)", value=preset))
+                seen.add(preset)
+
+        return choices[:25]
 
     @bot.tree.command(name="emoji-usage-export", description="[관리자 전용] 서버 전체 이모티콘 사용 통계 파일(CSV/JSON)을 다운로드합니다")
     @app_commands.describe(
@@ -1548,16 +1859,178 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False) -> int:
         )
         await interaction.followup.send(content=msg, file=dfile, ephemeral=True)
 
+    @bot.tree.command(
+        name="emoji-refresh-animated",
+        description="[관리자 전용] 작게 출력되는 기존 동적 이모지를 여백 제거 + 128px 최적화 버전으로 재업로드합니다",
+    )
+    @app_commands.describe(
+        limit="1회 실행당 최대 재업로드 개수 (디스코드 1시간 50개 한도 고려, 기본 20)",
+        only_small="True면 투명 여백이 크거나(fill<92%) 96px로 축소됐던 동적 이모지만 선별 교체 (기본 True)",
+        dry_run="True면 실제 교체 없이 대상 목록만 미리보기",
+    )
+    @app_commands.default_permissions(administrator=True)
+    async def cmd_refresh_animated(
+        interaction: discord.Interaction,
+        limit: app_commands.Range[int, 1, 45] = 20,
+        only_small: bool = True,
+        dry_run: bool = False,
+    ) -> None:
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message(
+                "이 명령어는 서버 **관리자(Administrator)** 권한이 필요합니다.", ephemeral=True
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild or await bot._get_target_guild()
+        if guild is None:
+            await interaction.followup.send("서버 정보를 불러올 수 없습니다.", ephemeral=True)
+            return
+
+        async with bot.sync_lock:
+            try:
+                live_emojis = await guild.fetch_emojis()
+            except Exception:
+                live_emojis = list(guild.emojis)
+
+            try:
+                ranking, _ = await asyncio.to_thread(fetch_live_ranking, cfg)
+            except Exception as e:
+                await interaction.followup.send(f"설문 데이터 조회 실패: `{e}`", ephemeral=True)
+                return
+
+            item_by_sid = {str(it["id"]): it for it in ranking}
+            managed = bot.state.managed
+            candidates: list[tuple[Any, str, dict[str, Any], str]] = []
+
+            for e in live_emojis:
+                if not e.animated:
+                    continue
+                rec = managed.get(str(e.id))
+                if not rec:
+                    continue
+                sid = str(rec.get("survey_id") or "")
+                item = item_by_sid.get(sid)
+                if not item or bool(item.get("custom")):
+                    continue
+                if only_small:
+                    metrics = await asyncio.to_thread(
+                        inspect_animated_source_metrics,
+                        item,
+                        survey_server_url=cfg.survey_server_url,
+                    )
+                    if not metrics:
+                        continue
+                    fill_r = float(metrics["fill_ratio"])
+                    n_fr = int(metrics["n_frames"])
+                    w, h = int(metrics["w"]), int(metrics["h"])
+                    reasons: list[str] = []
+                    if fill_r < 0.92:
+                        reasons.append(f"여백 큼({fill_r * 100:.0f}%)")
+                    if w < DISCORD_EMOJI_SIZE or h < DISCORD_EMOJI_SIZE:
+                        reasons.append(f"저해상도({w}x{h})")
+                    if n_fr >= 50:
+                        reasons.append(f"고프레임({n_fr}f)")
+                    if not reasons:
+                        continue
+                    reason_str = ", ".join(reasons)
+                else:
+                    reason_str = "전체 동적 이모지 재최적화"
+                candidates.append((e, sid, item, reason_str))
+
+            if not candidates:
+                await interaction.followup.send(
+                    "재최적화가 필요한 봇 관리 동적 이모지가 없습니다.", ephemeral=True
+                )
+                return
+
+            batch = candidates[: int(limit)]
+            remaining = len(candidates) - len(batch)
+
+            if dry_run:
+                lines = [
+                    f"- `:{e.name}:` — {reason}" for (e, _, _, reason) in batch[:25]
+                ]
+                if len(batch) > 25:
+                    lines.append(f"... 외 {len(batch) - 25}개")
+                await interaction.followup.send(
+                    f"🔍 **동적 이모지 크기 최적화 미리보기** (대상 {len(candidates)}개 중 이번 배치 {len(batch)}개)\n"
+                    + "\n".join(lines),
+                    ephemeral=True,
+                )
+                return
+
+            refreshed: list[str] = []
+            errors: list[str] = []
+            for e, sid, item, reason in batch:
+                try:
+                    img_bytes = await asyncio.to_thread(
+                        load_discord_emoji_bytes,
+                        item,
+                        survey_server_url=cfg.survey_server_url,
+                    )
+                    orig_name = e.name
+                    dn = str(item.get("dn") or item.get("n") or orig_name)
+                    await e.delete(reason=f"ER Emoji Bot: 동적 이모지 크기 최적화 교체 ({reason})")
+                    bot.state.remove_managed(e.id)
+                    await asyncio.sleep(0.5)
+                    created = await guild.create_custom_emoji(
+                        name=orig_name,
+                        image=img_bytes,
+                        reason=f"ER Emoji Bot: 동적 이모지 128px 최적화 ({len(img_bytes) / 1024:.1f}KB)",
+                    )
+                    bot.state.record_managed(
+                        created.id,
+                        survey_id=sid,
+                        slug=created.name,
+                        dn=dn,
+                        animated=True,
+                    )
+                    refreshed.append(f"`:{created.name}:` ({len(img_bytes) / 1024:.1f}KB)")
+                    await asyncio.sleep(1.1)
+                except discord.HTTPException as ex:
+                    errors.append(f":{e.name}: HTTP {ex.status} ({ex.text[:80]})")
+                    if ex.status == 429:
+                        break
+                except Exception as ex:
+                    errors.append(f":{e.name}: {ex}")
+
+            summary_lines = [
+                f"✨ **동적 이모지 크기 최적화 재업로드 완료**",
+                f"- 성공: **{len(refreshed)}개** / 이번 배치 {len(batch)}개 (남은 대상: {remaining}개)",
+            ]
+            if refreshed:
+                shown = ", ".join(refreshed[:15])
+                if len(refreshed) > 15:
+                    shown += f" 외 {len(refreshed) - 15}개"
+                summary_lines.append(f"- 교체됨: {shown}")
+            if errors:
+                summary_lines.append(f"- 오류 ({len(errors)}건): " + "; ".join(errors[:5]))
+            if remaining > 0:
+                summary_lines.append(
+                    "- 디스코드 1시간 50개 생성 제한을 피하기 위해 남은 항목은 잠시 후 `/emoji-refresh-animated`를 다시 실행해 주세요."
+                )
+            await interaction.followup.send("\n".join(summary_lines), ephemeral=True)
+
     try:
         bot.run(cfg.bot_token)
     except discord.PrivilegedIntentsRequired:
         print("=" * 68)
-        print("[error] Discord Developer Portal에서 'Message Content Intent'를 켜주세요!")
-        print("  설정 경로: Developer Portal → 애플리케이션 선택 → 봇(Bot) 탭")
-        print("            → Privileged Gateway Intents → 'Message Content Intent' ON → 저장")
-        print("  (채팅 메시지의 이모지 사용 횟수를 집계하기 위해 필수입니다)")
+        print("[경고] Discord Developer Portal에서 'Message Content Intent'가 꺼져 있어")
+        print("       반응(리액션) 이용량 추적 모드로 자동 전환합니다.")
+        print("  (채팅 이모지 집계까지 쓰려면 Developer Portal → 봇(Bot) → Message Content Intent ON)")
         print("=" * 68)
-        return 1
+        fallback_bot = EmojiSyncBot(enable_message_content=False)
+        for cmd in bot.tree.get_commands():
+            fallback_bot.tree.add_command(cmd)
+        bot = fallback_bot
+        try:
+            bot.run(cfg.bot_token, log_handler=None)
+        except discord.LoginFailure:
+            print("[error] 디스코드 봇 토큰이 올바르지 않습니다. discord_bot.json 의 bot_token 을 확인하세요.")
+            return 1
+        except KeyboardInterrupt:
+            print("\n[bot] 봇을 종료합니다.")
     except discord.LoginFailure:
         print("[error] 디스코드 봇 토큰이 올바르지 않습니다. discord_bot.json 의 bot_token 을 확인하세요.")
         return 1
@@ -1570,8 +2043,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Discord Emoji Auto-Sync Bot for ER Emoji Survey")
     parser.add_argument("--config", default=str(DEFAULT_BOT_CONFIG_PATH), help="Path to discord_bot.json")
     parser.add_argument("--dry-run", action="store_true", help="Preview changes without modifying Discord emojis")
+    parser.add_argument(
+        "--readd-deleted",
+        choices=("ask", "yes", "no"),
+        default="ask",
+        help="On startup, whether to re-add emojis manually deleted from Discord (default: ask Y/N)",
+    )
     args = parser.parse_args(argv)
-    return _run_bot(Path(args.config), cli_dry_run=args.dry_run)
+    return _run_bot(Path(args.config), cli_dry_run=args.dry_run, readd_deleted_mode=args.readd_deleted)
 
 
 if __name__ == "__main__":

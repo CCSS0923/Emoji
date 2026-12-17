@@ -763,41 +763,143 @@ def _encode_discord_png(rgba: Image.Image, max_bytes: int = DISCORD_MAX_BYTES) -
     return (out.getvalue(), 96)
 
 
+def _measure_frames_union_bbox(
+    rgba_frames: list[Image.Image],
+    alpha_threshold: int = 16,
+) -> tuple[Optional[tuple[int, int, int, int]], float, tuple[int, int]]:
+    """Compute union non-transparent bounding box across all RGBA frames.
+
+    Returns (bbox_or_none, fill_ratio, (base_w, base_h)) where bbox is
+    (x0, y0, x1_exclusive, y1_exclusive) and fill_ratio is max(bw/w, bh/h).
+    """
+    if not rgba_frames:
+        return (None, 1.0, (0, 0))
+    base_w, base_h = rgba_frames[0].size
+    if base_w <= 0 or base_h <= 0:
+        return (None, 1.0, (base_w, base_h))
+
+    x0, y0, x1, y1 = base_w, base_h, -1, -1
+    for fr in rgba_frames:
+        if fr.size != (base_w, base_h):
+            fr = fr.resize((base_w, base_h), Image.Resampling.LANCZOS)
+        alpha = np.asarray(fr, dtype=np.uint8)[:, :, 3]
+        ys, xs = np.where(alpha >= alpha_threshold)
+        if xs.size == 0:
+            continue
+        x0 = min(x0, int(xs.min()))
+        y0 = min(y0, int(ys.min()))
+        x1 = max(x1, int(xs.max()))
+        y1 = max(y1, int(ys.max()))
+
+    if x1 < x0 or y1 < y0:
+        return (None, 1.0, (base_w, base_h))
+
+    bw = x1 - x0 + 1
+    bh = y1 - y0 + 1
+    fill_ratio = max(bw / float(base_w), bh / float(base_h))
+    return ((x0, y0, x1 + 1, y1 + 1), fill_ratio, (base_w, base_h))
+
+
+def _trim_animated_frames_to_square(
+    rgba_frames: list[Image.Image],
+    *,
+    pad_ratio: float = 0.03,
+    alpha_threshold: int = 16,
+    min_fill_trigger: float = 0.92,
+) -> tuple[list[Image.Image], float, bool]:
+    """Trim excess transparent margins consistently across all animation frames.
+
+    Uses the union alpha bounding box across every frame so moving parts are never
+    clipped and frame alignment never jitters, then centers into a square canvas
+    with a small `pad_ratio` margin.
+    """
+    bbox, fill_ratio, (base_w, base_h) = _measure_frames_union_bbox(
+        rgba_frames, alpha_threshold=alpha_threshold
+    )
+    if bbox is None or (fill_ratio >= min_fill_trigger and base_w == base_h):
+        return (rgba_frames, fill_ratio, False)
+
+    x0, y0, x1, y1 = bbox
+    bw = x1 - x0
+    bh = y1 - y0
+    side = max(bw, bh)
+    margin = max(1, int(round(side * pad_ratio)))
+    canvas_side = side + margin * 2
+    ox = (canvas_side - bw) // 2
+    oy = (canvas_side - bh) // 2
+
+    trimmed: list[Image.Image] = []
+    for fr in rgba_frames:
+        if fr.size != (base_w, base_h):
+            fr = fr.resize((base_w, base_h), Image.Resampling.LANCZOS)
+        cropped = fr.crop((x0, y0, x1, y1))
+        canvas = Image.new("RGBA", (canvas_side, canvas_side), (0, 0, 0, 0))
+        canvas.paste(cropped, (ox, oy), cropped)
+        trimmed.append(canvas)
+
+    return (trimmed, fill_ratio, True)
+
+
 def _encode_discord_gif(
     rgba_frames: list[Image.Image],
     durations: list[int],
     max_bytes: int = DISCORD_MAX_BYTES,
+    trim_transparent: bool = True,
 ) -> tuple[bytes, int]:
-    """Encode cropped square RGBA frames into a Discord-compliant <=250KB animated GIF."""
+    """Encode RGBA frames into a Discord-compliant <=250KB animated GIF.
+
+    Prioritizes full 128x128 resolution (exhausting frame-step and palette
+    reductions before ever stepping down resolution) and optionally trims excess
+    transparent margins using the union bounding box across all frames.
+    """
+    work_frames = rgba_frames
+    if trim_transparent and work_frames:
+        work_frames, _, _ = _trim_animated_frames_to_square(work_frames)
+
     presets = [
         (128, 1, 160),
         (128, 2, 128),
+        (128, 2, 96),
         (128, 3, 96),
-        (96, 2, 96),
+        (128, 3, 64),
+        (128, 4, 64),
+        (128, 5, 48),
+        (112, 3, 64),
         (96, 3, 64),
-        (80, 3, 48),
-        (64, 3, 48),
+        (96, 4, 48),
+        (80, 4, 48),
         (64, 4, 32),
     ]
     best_data = b""
-    best_size = 128
+    best_size = DISCORD_EMOJI_SIZE
+    n_total = len(work_frames)
+    resized_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
 
     for size, step, colors in presets:
+        # Never collapse a multi-frame animation down to 1 static frame
+        if n_total > 1 and step > 1 and n_total <= step:
+            continue
         sel_frames: list[Image.Image] = []
         sel_durs: list[int] = []
-        for idx in range(0, len(rgba_frames), step):
-            fr = rgba_frames[idx]
-            if fr.size != (size, size):
-                fr = fr.resize((size, size), Image.Resampling.LANCZOS)
-            arr = np.asarray(fr, dtype=np.uint8)
-            alpha = arr[:, :, 3]
-            trans = alpha < 96
+        for idx in range(0, n_total, step):
+            cache_key = (size, idx)
+            cached = resized_cache.get(cache_key)
+            if cached is None:
+                fr = work_frames[idx]
+                if fr.size != (size, size):
+                    fr = fr.resize((size, size), Image.Resampling.LANCZOS)
+                arr = np.asarray(fr, dtype=np.uint8)
+                trans = arr[:, :, 3] < 96
+                rgb = arr[:, :, :3].copy()
+                if not bool(np.all(trans)):
+                    rgb[trans] = np.median(rgb[~trans], axis=0).astype(np.uint8)
+                cached = (rgb, trans)
+                resized_cache[cache_key] = cached
+            rgb, trans = cached
             if bool(np.all(trans)):
                 pf = Image.new("P", (size, size), 255)
                 pf.putpalette([0] * (256 * 3))
             else:
-                rgb = arr[:, :, :3].copy()
-                rgb[trans] = np.median(rgb[~trans], axis=0).astype(np.uint8)
                 q = Image.fromarray(rgb, "RGB").quantize(
                     colors=min(255, colors),
                     method=Image.Quantize.MEDIANCUT,
@@ -932,7 +1034,12 @@ def _write_custom_image_files(
         gif_rel = f"assets/custom/{slug}.gif"
         thumb_rel = f"assets/custom/thumbs/{slug}.png"
 
-        gif_bytes, final_dim = _encode_discord_gif(frames, durations, max_bytes=DISCORD_MAX_BYTES)
+        gif_bytes, final_dim = _encode_discord_gif(
+            frames,
+            durations,
+            max_bytes=DISCORD_MAX_BYTES,
+            trim_transparent=False,
+        )
         (survey_dir / gif_rel).write_bytes(gif_bytes)
         thumb_frame.save(survey_dir / thumb_rel, format="PNG", optimize=True)
         return (gif_rel, thumb_rel, gif_rel, len(gif_bytes), f"{final_dim}x{final_dim}")
@@ -962,82 +1069,39 @@ def _build_builtin_hash_index(survey_dir: Path, items: list[dict[str, Any]]) -> 
     return hashes
 
 
-def _compress_gif_for_discord(src_gif: Path, max_bytes: int = 250 * 1024) -> bytes:
-    """Compress an animated GIF to fit strictly under Discord's 256 KB emoji limit."""
+def _compress_gif_for_discord(
+    src_gif: Path,
+    max_bytes: int = DISCORD_MAX_BYTES,
+    trim_transparent: bool = True,
+) -> bytes:
+    """Compress & normalize an animated GIF to full 128x128 strictly under Discord's 256 KB limit."""
     raw = src_gif.read_bytes()
-    if len(raw) <= max_bytes:
-        return raw
-
     rgba_frames: list[Image.Image] = []
     durations: list[int] = []
     with Image.open(src_gif) as im:
-        n = getattr(im, "n_frames", 1)
+        w, h = im.size
+        if not trim_transparent and len(raw) <= max_bytes and w == h >= DISCORD_EMOJI_SIZE:
+            return raw
+        n = int(getattr(im, "n_frames", 1) or 1)
         for i in range(n):
             im.seek(i)
             rgba_frames.append(im.convert("RGBA"))
             durations.append(max(20, int(im.info.get("duration", 40) or 40)))
 
-    presets = [
-        (128, 2, 128),
-        (128, 3, 96),
-        (96, 2, 96),
-        (96, 3, 64),
-        (80, 3, 48),
-        (64, 3, 48),
-    ]
-    best = raw
-    for size, step, colors in presets:
-        sel_frames: list[Image.Image] = []
-        sel_durs: list[int] = []
-        for idx in range(0, len(rgba_frames), step):
-            fr = rgba_frames[idx].resize((size, size), Image.Resampling.LANCZOS)
-            arr = np.asarray(fr, dtype=np.uint8)
-            alpha = arr[:, :, 3]
-            trans = alpha < 96
-            if bool(np.all(trans)):
-                pf = Image.new("P", (size, size), 255)
-                pf.putpalette([0] * (256 * 3))
-            else:
-                rgb = arr[:, :, :3].copy()
-                rgb[trans] = np.median(rgb[~trans], axis=0).astype(np.uint8)
-                q = Image.fromarray(rgb, "RGB").quantize(
-                    colors=min(255, colors),
-                    method=Image.Quantize.MEDIANCUT,
-                    dither=Image.Dither.NONE,
-                )
-                q_arr = np.asarray(q, dtype=np.uint8).copy()
-                q_arr[trans] = 255
-                pal = q.getpalette() or [0] * (256 * 3)
-                if len(pal) < 256 * 3:
-                    pal = pal + [0] * (256 * 3 - len(pal))
-                pal[255 * 3 : 255 * 3 + 3] = [0, 0, 0]
-                pf = Image.fromarray(q_arr, "P")
-                pf.putpalette(pal[: 256 * 3])
-            pf.info["transparency"] = 255
-            pf.info["disposal"] = 2
-            sel_frames.append(pf)
-            dur = sum(durations[idx : min(len(durations), idx + step)])
-            sel_durs.append(max(20, int(round(dur / 10.0) * 10)))
+    if len(raw) <= max_bytes and w == h >= DISCORD_EMOJI_SIZE:
+        if not trim_transparent:
+            return raw
+        _, fill_ratio, _ = _measure_frames_union_bbox(rgba_frames)
+        if fill_ratio >= 0.92:
+            return raw
 
-        if not sel_frames:
-            continue
-        out = io.BytesIO()
-        sel_frames[0].save(
-            out,
-            format="GIF",
-            save_all=True,
-            append_images=sel_frames[1:],
-            duration=sel_durs,
-            loop=0,
-            disposal=2,
-            transparency=255,
-            optimize=False,
-        )
-        data = out.getvalue()
-        best = data
-        if len(data) <= max_bytes:
-            return data
-    return best
+    gif_bytes, _ = _encode_discord_gif(
+        rgba_frames,
+        durations,
+        max_bytes=max_bytes,
+        trim_transparent=trim_transparent,
+    )
+    return gif_bytes or raw
 
 
 COMPRESSIBLE_PREFIXES = (
