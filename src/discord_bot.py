@@ -189,7 +189,7 @@ class ManagedStateStore:
         slug: str,
         dn: str,
         animated: bool,
-        optimized_v: int = 2,
+        optimized_v: int = 3,
     ) -> None:
         self.managed[str(discord_emoji_id)] = {
             "survey_id": survey_id,
@@ -1903,7 +1903,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
 
             item_by_sid = {str(it["id"]): it for it in ranking}
             managed = bot.state.managed
-            candidates: list[tuple[Any, str, dict[str, Any], str]] = []
+            candidates: list[tuple[float, Any, str, dict[str, Any], str]] = []
 
             for e in live_emojis:
                 if not e.animated:
@@ -1911,7 +1911,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                 rec = managed.get(str(e.id))
                 if not rec:
                     continue
-                if only_small and int(rec.get("optimized_v") or 0) >= 2:
+                if only_small and int(rec.get("optimized_v") or 0) >= 3:
                     continue
                 sid = str(rec.get("survey_id") or "")
                 item = item_by_sid.get(sid)
@@ -1929,8 +1929,8 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                     n_fr = int(metrics["n_frames"])
                     w, h = int(metrics["w"]), int(metrics["h"])
                     reasons: list[str] = []
-                    if fill_r < 0.92:
-                        reasons.append(f"여백 큼({fill_r * 100:.0f}%)")
+                    if fill_r < 0.90:
+                        reasons.append(f"본체 작음({fill_r * 100:.0f}%)")
                     if w < DISCORD_EMOJI_SIZE or h < DISCORD_EMOJI_SIZE:
                         reasons.append(f"저해상도({w}x{h})")
                     if n_fr >= 50:
@@ -1939,8 +1939,12 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         continue
                     reason_str = ", ".join(reasons)
                 else:
+                    fill_r = 1.0
                     reason_str = "전체 동적 이모지 재최적화"
-                candidates.append((e, sid, item, reason_str))
+                candidates.append((fill_r, e, sid, item, reason_str))
+
+            # Process smallest-character emojis first so the worst ones are fixed in the first batch
+            candidates.sort(key=lambda t: (t[0], t[1].name))
 
             if not candidates:
                 await interaction.followup.send(
@@ -1953,7 +1957,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
 
             if dry_run:
                 lines = [
-                    f"- `:{e.name}:` — {reason}" for (e, _, _, reason) in batch[:25]
+                    f"- `:{e.name}:` — {reason}" for (_, e, _, _, reason) in batch[:25]
                 ]
                 if len(batch) > 25:
                     lines.append(f"... 외 {len(batch) - 25}개")
@@ -1966,7 +1970,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
 
             refreshed: list[str] = []
             errors: list[str] = []
-            for e, sid, item, reason in batch:
+            for _, e, sid, item, reason in batch:
                 try:
                     img_bytes = await asyncio.to_thread(
                         load_discord_emoji_bytes,
@@ -1989,7 +1993,7 @@ def _run_bot(config_path: Path, cli_dry_run: bool = False, readd_deleted_mode: s
                         slug=created.name,
                         dn=dn,
                         animated=True,
-                        optimized_v=2,
+                        optimized_v=3,
                     )
                     refreshed.append(f"`:{created.name}:` ({len(img_bytes) / 1024:.1f}KB)")
                     await asyncio.sleep(1.1)

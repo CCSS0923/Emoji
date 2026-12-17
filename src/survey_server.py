@@ -765,12 +765,19 @@ def _encode_discord_png(rgba: Image.Image, max_bytes: int = DISCORD_MAX_BYTES) -
 
 def _measure_frames_union_bbox(
     rgba_frames: list[Image.Image],
-    alpha_threshold: int = 16,
+    alpha_threshold: int = 96,
+    tail_percentile: float = 0.008,
 ) -> tuple[Optional[tuple[int, int, int, int]], float, tuple[int, int]]:
-    """Compute union non-transparent bounding box across all RGBA frames.
+    """Compute a robust occupancy-weighted bounding box across all RGBA frames.
 
-    Returns (bbox_or_none, fill_ratio, (base_w, base_h)) where bbox is
-    (x0, y0, x1_exclusive, y1_exclusive) and fill_ratio is max(bw/w, bh/h).
+    Accumulates how many frames each pixel is opaque (`alpha >= alpha_threshold`)
+    and takes the `[tail_percentile, 1 - tail_percentile]` marginal mass range on
+    X and Y. This prevents tiny flying sparkles/particles at the canvas edge from
+    keeping the main character shrunken, while keeping >98% of the character's
+    body and motion intact.
+
+    Returns `(bbox_or_none, fill_ratio, (base_w, base_h))` where `bbox` is
+    `(x0, y0, x1_exclusive, y1_exclusive)` and `fill_ratio` is `max(bw/w, bh/h)`.
     """
     if not rgba_frames:
         return (None, 1.0, (0, 0))
@@ -778,21 +785,32 @@ def _measure_frames_union_bbox(
     if base_w <= 0 or base_h <= 0:
         return (None, 1.0, (base_w, base_h))
 
-    x0, y0, x1, y1 = base_w, base_h, -1, -1
+    heat = np.zeros((base_h, base_w), dtype=np.int32)
     for fr in rgba_frames:
         if fr.size != (base_w, base_h):
             fr = fr.resize((base_w, base_h), Image.Resampling.LANCZOS)
         alpha = np.asarray(fr, dtype=np.uint8)[:, :, 3]
-        ys, xs = np.where(alpha >= alpha_threshold)
-        if xs.size == 0:
-            continue
-        x0 = min(x0, int(xs.min()))
-        y0 = min(y0, int(ys.min()))
-        x1 = max(x1, int(xs.max()))
-        y1 = max(y1, int(ys.max()))
+        heat += (alpha >= alpha_threshold).astype(np.int32)
 
-    if x1 < x0 or y1 < y0:
+    total_mass = float(heat.sum())
+    if total_mass <= 0.0:
         return (None, 1.0, (base_w, base_h))
+
+    if tail_percentile > 0.0:
+        col_cdf = np.cumsum(heat.sum(axis=0), dtype=np.float64) / total_mass
+        row_cdf = np.cumsum(heat.sum(axis=1), dtype=np.float64) / total_mass
+        x0 = int(np.searchsorted(col_cdf, tail_percentile))
+        x1 = int(np.searchsorted(col_cdf, 1.0 - tail_percentile))
+        y0 = int(np.searchsorted(row_cdf, tail_percentile))
+        y1 = int(np.searchsorted(row_cdf, 1.0 - tail_percentile))
+        x0 = max(0, min(base_w - 1, x0))
+        x1 = max(x0, min(base_w - 1, x1))
+        y0 = max(0, min(base_h - 1, y0))
+        y1 = max(y0, min(base_h - 1, y1))
+    else:
+        ys, xs = np.where(heat >= 1)
+        x0, x1 = int(xs.min()), int(xs.max())
+        y0, y1 = int(ys.min()), int(ys.max())
 
     bw = x1 - x0 + 1
     bh = y1 - y0 + 1
@@ -803,18 +821,22 @@ def _measure_frames_union_bbox(
 def _trim_animated_frames_to_square(
     rgba_frames: list[Image.Image],
     *,
-    pad_ratio: float = 0.03,
-    alpha_threshold: int = 16,
-    min_fill_trigger: float = 0.92,
+    pad_ratio: float = 0.04,
+    alpha_threshold: int = 96,
+    tail_percentile: float = 0.008,
+    min_fill_trigger: float = 0.90,
 ) -> tuple[list[Image.Image], float, bool]:
-    """Trim excess transparent margins consistently across all animation frames.
+    """Trim excess transparent margins & edge-sparkle padding across all animation frames.
 
-    Uses the union alpha bounding box across every frame so moving parts are never
-    clipped and frame alignment never jitters, then centers into a square canvas
-    with a small `pad_ratio` margin.
+    Uses the occupancy-weighted robust bounding box across all frames so moving
+    body parts are preserved without jitter while stray edge particles do not
+    shrink the character, then centers into a square canvas with `pad_ratio`
+    breathing room so the character fills Discord's emoji slot cleanly.
     """
     bbox, fill_ratio, (base_w, base_h) = _measure_frames_union_bbox(
-        rgba_frames, alpha_threshold=alpha_threshold
+        rgba_frames,
+        alpha_threshold=alpha_threshold,
+        tail_percentile=tail_percentile,
     )
     if bbox is None or (fill_ratio >= min_fill_trigger and base_w == base_h):
         return (rgba_frames, fill_ratio, False)
@@ -823,18 +845,31 @@ def _trim_animated_frames_to_square(
     bw = x1 - x0
     bh = y1 - y0
     side = max(bw, bh)
-    margin = max(1, int(round(side * pad_ratio)))
-    canvas_side = side + margin * 2
-    ox = (canvas_side - bw) // 2
-    oy = (canvas_side - bh) // 2
+    margin = max(2, int(round(side * pad_ratio)))
+
+    # Expand crop window symmetrically around the core bbox within source bounds
+    # so character outlines (outer 0.8% hair/edges) remain crisp instead of hard-cut.
+    cx = (x0 + x1) / 2.0
+    cy = (y0 + y1) / 2.0
+    half_win = (side + margin * 2) / 2.0
+    win_side = max(1, int(round(half_win * 2)))
+    wx0 = int(round(cx - win_side / 2.0))
+    wy0 = int(round(cy - win_side / 2.0))
+    wx1 = wx0 + win_side
+    wy1 = wy0 + win_side
 
     trimmed: list[Image.Image] = []
     for fr in rgba_frames:
         if fr.size != (base_w, base_h):
             fr = fr.resize((base_w, base_h), Image.Resampling.LANCZOS)
-        cropped = fr.crop((x0, y0, x1, y1))
-        canvas = Image.new("RGBA", (canvas_side, canvas_side), (0, 0, 0, 0))
-        canvas.paste(cropped, (ox, oy), cropped)
+        canvas = Image.new("RGBA", (win_side, win_side), (0, 0, 0, 0))
+        sx0 = max(0, wx0)
+        sy0 = max(0, wy0)
+        sx1 = min(base_w, wx1)
+        sy1 = min(base_h, wy1)
+        if sx1 > sx0 and sy1 > sy0:
+            patch = fr.crop((sx0, sy0, sx1, sy1))
+            canvas.paste(patch, (sx0 - wx0, sy0 - wy0), patch)
         trimmed.append(canvas)
 
     return (trimmed, fill_ratio, True)
